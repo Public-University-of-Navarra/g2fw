@@ -1,0 +1,16 @@
+# Carpetas de compilacion y temporales de CCS
+Debug/
+Release/
+.launches/
+.theia/
+.clangd
+
+# Binarios y ficheros generados
+*.out
+*.obj
+*.map
+*.d
+*.d_raw
+*.tmp
+*_linkInfo.xml
+project.log
