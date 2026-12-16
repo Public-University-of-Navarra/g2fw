@@ -27,7 +27,7 @@ commands (its own IMUs keep the drone stable, at a much higher rate than ours).
 camera --> DSP --$GATE, UART1, 30 Hz----> deteccion --> navegacion ---------+
              \--DSP_SYNC, IO33 (time)---> camera                            |
                                                                             v
-tof_front, tof_inf, imu INT2 --> seguridad --"stop" (always wins)------> fc_link --UART2--> flight controller
+tof_front, tof_inf, imu INT2 --> seguridad --"quieto" (always wins)----> fc_link --UART2--> flight controller
 ```
 
 Two paths, each at its own rate:
@@ -35,23 +35,24 @@ Two paths, each at its own rate:
 | Path | Input | Rate | Output |
 |------|-------|------|--------|
 | **Navigation** (slow) | `$GATE` from the DSP | 30 Hz, set by the camera (NTSC) | where to fly to cross the gate |
-| **Safety** (fast) | `tof_front` (INT, 60 Hz), `tof_inf` (up to ~50 Hz), IMU INT2 (free fall / shock) | as soon as each sensor has a new sample | **stop**, which overrides any navigation order |
+| **Safety** (fast) | `tof_front` (INT, 60 Hz), `tof_inf` (up to ~50 Hz), IMU INT2 (free fall / shock) | as soon as each sensor has a new sample | **`quieto`**, which overrides any navigation order |
 
 Every sensor keeps being read at its own rate, as today: nothing waits for the camera. `DSP_SYNC`
 only gives the time of each image, so a gate detection can be matched with the sensor samples
 taken at the same moment.
 
-### When the ESP32 sends a frame to the flight controller
+### When the ESP32 sends a line to the flight controller
 
-One frame format, one sender (`fc_link`). A frame is sent **as soon as** any of these happens:
+One line format, one sender (`fc_link`). A line is sent **as soon as** any of these happens:
 
 1. a new `$GATE` arrives from the DSP (navigation order, no added delay);
-2. `seguridad` detects danger (stop frame, without waiting);
-3. 20 ms have passed with nothing sent (heartbeat, at least 50 Hz: the flight controller side
-   knows the ESP32 is alive; if frames stop arriving, it should stop the drone).
+2. `seguridad` detects danger (`cmd=quieto`, without waiting);
+3. 20 ms have passed with nothing sent (heartbeat, at least 50 Hz: the last line is repeated, so
+   the flight controller side knows the ESP32 is alive; if lines stop arriving, it should stop
+   the drone).
 
-While the danger lasts, every frame carries "stop". From danger to frame on the wire: about
-1-2 ms (plus up to 1.2 ms if a frame is still being sent).
+While the danger lasts, every line carries `cmd=quieto`. From danger to line on the wire: about
+1-2 ms (plus up to ~2.5 ms if a line is still being sent).
 
 ## Planned components (proposal)
 
@@ -60,9 +61,9 @@ They follow the same `begin` / `update` / `get` pattern and do not change any ex
 | Component | What it does | Uses |
 |-----------|--------------|------|
 | `deteccion` | Reads the `$GATE` frames of the DSP on UART1 RX (IO35), checks header and checksum, keeps the last valid detection and its time. Does not decide anything. | `Serial1`, 115200 |
-| `seguridad` | Checks every new sample of `tof_front` (16 zones), `tof_inf` and the IMU INT2 flag. Raises "stop" if any of them is in danger. | getters of those components |
-| `navegacion` | Turns the last detection into an order (forward, lateral, vertical, yaw rate) with a small state machine. | `deteccion_get()` |
-| `fc_link` | Builds and sends our binary frame to the flight controller on UART2 (IO25), applying the "stop" of `seguridad` above everything. | `Serial2` |
+| `seguridad` | Checks every new sample of `tof_front` (16 zones), `tof_inf` and the IMU INT2 flag. Forces `cmd=quieto` if any of them is in danger. | getters of those components |
+| `navegacion` | Turns the last detection into **one** of the 7 orders of `fc_link` with a small state machine. No yaw: the flight controller side controls speed and acceleration. | `deteccion_get()` |
+| `fc_link` | Sends the text line shared with group 1 to the flight controller on UART2 (IO25), applying the `quieto` of `seguridad` above everything. | `Serial2` |
 | `imu` (change) | Also configures the LSM6DSV16X to raise **INT2 (IO18)** on free fall or shock, detected by the IMU itself. Interrupt routine only sets a flag. | INT2, set up once in `imu_begin()` |
 
 Data flow inside `loop()`: sensors `update()` -> `deteccion_update()` -> `seguridad_update()` ->
@@ -112,7 +113,7 @@ is considered lost (hung, cable, power), not just "no gate".
 
 ```cpp
 struct seguridad_data_t {
-  bool     stop;         // true = danger, fc_link must send "stop"
+  bool     stop;         // true = danger, fc_link must send cmd=quieto
   uint8_t  cause;        // bit0 tof_front, bit1 tof_inf, bit2 imu free fall, bit3 imu shock
   uint16_t front_min_mm; // closest obstacle ahead, mm
 };
@@ -126,32 +127,45 @@ int seguridad_get(seguridad_data_t *out);
 
 | State | When | Order |
 |-------|------|-------|
-| Searching | `found = 0` | stay in place, slow yaw rotation |
-| Aligning | gate seen, far from the centre (`cx`, `cy` large) | lateral and vertical to centre it, little or no forward |
-| Forward | gate centred | forward, slower the bigger the gate looks (`w`) |
-| Crossing | gate was big and centred, then disappears | keep straight for `NAV_CROSS_MS`, then Searching |
+| Searching | `found = 0` | `quieto` (no yaw order; a left/right sweep can be tried later) |
+| Aligning | gate seen, far from the centre (`cx`, `cy` outside `NAV_DEAD_X` / `NAV_DEAD_Y`) | `izquierda` / `derecha` / `arriba` / `abajo`, one per line, to centre it |
+| Forward | gate centred | `adelante` |
+| Crossing | gate was big and centred, then disappears | `adelante` for `NAV_CROSS_MS`, then Searching |
 
 A short loss (one or two images) does **not** start Searching: the last order is kept for
 `NAV_LOST_MS`. When the drone is very close, the LEDs leave the image and `found = 0` arrives:
 that is the Crossing state, not a lost gate.
 
-### fc_link: our frame to the flight controller (UART2, binary, 14 bytes, little-endian)
+### fc_link: line to the flight controller (UART2, text, shared with group 1)
 
-The company that provides the flight controller translates our frame for it, so we define it.
-**To confirm with them:** units, rate, baud rate and what they do when frames stop.
+The company that provides the flight controller controls speed and acceleration; we only say
+**what** to do, with 7 orders. They asked both groups to use the same protocol, so we use the
+**same text line as group 1** (decision of 16/12/2026). Only the prefix changes: group 1 sends
+`[dsp]` (their DSP decides the order), we send `[esp32]`. How each group decides the order is
+its own business.
 
-| Bytes | Field | Type | Unit |
-|-------|-------|------|------|
-| 0-1   | header | `0xC3 0x3C` | (different from the DSP frame) |
-| 2-3   | `seq` | uint16 | - |
-| 4-5   | forward (+ ahead) | int16 | mm/s |
-| 6-7   | lateral (+ right) | int16 | mm/s |
-| 8-9   | vertical (+ up) | int16 | mm/s |
-| 10-11 | yaw rate (+ right) | int16 | 0.1 deg/s |
-| 12    | flags | uint8 | bit0 stop, bit1 gate seen, bit2 emergency (IMU) |
-| 13    | checksum | uint8 | XOR of bytes 2 to 12 |
+```text
+[esp32] t=<ms> cmd=<order>\n
+[esp32] t=15320 cmd=izquierda
+```
 
-With "stop" set, the four speeds are 0.
+- UART2, 115200 baud, 8N1 (baud rate to confirm with the company). One line per order, ending
+  in a line feed.
+- `t`: milliseconds since the ESP32 started (`millis()`).
+- `cmd`: one of these, lower case, no accents (same codes as group 1):
+
+| Code | `cmd` | The drone |
+|-----:|-------|-----------|
+| 0 | `quieto` | stays still (no gate, or danger) |
+| 1 | `arriba` | goes up |
+| 2 | `abajo` | goes down |
+| 3 | `izquierda` | moves left |
+| 4 | `derecha` | moves right |
+| 5 | `adelante` | moves forward |
+| 6 | `atras` | moves back |
+
+**To tell the company:** read only `t=` and `cmd=` (the prefix differs between groups), the
+baud rate, and that we send one line every 20 ms as a heartbeat even if the order does not change.
 
 ### Values to tune in the tests (`// AJUSTAR TRAS PRUEBAS`)
 
@@ -166,9 +180,9 @@ The starting values only make the code work from day one: **none of them is meas
 | `SEG_FRONT_STOP_MM` | `seguridad` | ~500 mm | measure how far the drone (rover first) needs to stop |
 | `SEG_INF_MIN_MM` | `seguridad` | ~200 mm | from take-off and landing tests |
 | `DET_TIMEOUT_MS` | `deteccion` | 200 ms | DSP considered lost after this |
+| `NAV_DEAD_X` / `NAV_DEAD_Y` | `navegacion` | to measure | dead zone around the centre (px) where the gate counts as centred |
 | `NAV_LOST_MS` | `navegacion` | ~300 ms | keep the last order during short losses |
 | `NAV_CROSS_MS` | `navegacion` | to measure | time to fly through the gate |
-| `NAV_MAX_*` speeds | `navegacion` | low | raise them step by step in the tests |
 
 ### Future work (not in the first version)
 
@@ -347,7 +361,7 @@ Reserved, nobody else uses them:
 |-------------|-----------------------------------------------------------------------|
 | IO1 / IO3   | UART0: USB of the DevKit, contract serial output                      |
 | IO32 / IO35 | UART1 TX (DSP_LINK_A) / RX (DSP_LINK_B, input only): DSP, **115200 baud** (same as the DSP code) |
-| IO25 / IO39 | UART2 TX / RX (input only): flight controller, our binary frame (`fc_link`); baud rate to confirm with the company |
+| IO25 / IO39 | UART2 TX / RX (input only): flight controller, text line shared with group 1 (`fc_link`); baud rate to confirm with the company |
 
 ## Serial format
 
@@ -433,5 +447,5 @@ approved. They use the getters above, so the existing component APIs do not chan
 
 The old plan of a binary frame from the ESP32 to the DSP (header `0xAA 0x55`, sensor data tagged
 with `n_img`) and of MAVLink v2 messages from the ESP32 to the Pixhawk is replaced by the
-proposal: the DSP only sends detections, and the company translates our frame for the flight
-controller.
+proposal: the DSP only sends detections, and the ESP32 sends the text line shared with group 1,
+which the company reads for the flight controller.
