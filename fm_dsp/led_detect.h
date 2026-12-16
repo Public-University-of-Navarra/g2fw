@@ -19,14 +19,14 @@
 **              PARAMETROS CALIBRABLES EN VIVO (CCS -> Expressions)
 ******************************************************************************/
 volatile int led_y_min       = 55;   /* Brillo minimo (55 rojos oscuros; 100+ LEDs fuertes) */
-volatile int led_cr_min      = 158;  /* Rojo minimo (original: 150, estricto: 170)          */
-volatile int led_cb_max      = 136;  /* Permite nucleo de LED algo rosado; bloquea magenta  */
-volatile int led_crcb_min    = 42;   /* Diferencia minima Cr - Cb (orig: 35, estricto: 55)  */
+volatile int led_cr_min      = 150;  /* Rojo minimo (original: 150, estricto: 170)          */
+volatile int led_cb_max      = 142;  /* Permite nucleo de LED algo rosado; bloquea magenta  */
+volatile int led_crcb_min    = 36;   /* Diferencia minima Cr - Cb (orig: 35, estricto: 55)  */
 volatile int led_hue_ratio   = 14;   /* 14 => (Cr-128)*10 >= 14*(128-Cb) (1.4x anti-piel)   */
 volatile int led_merge_px    = 12;   /* Radio de agrupacion de un mismo LED (px)            */
-volatile int led_min_pix     = 6;    /* Pixeles minimos por LED (equivalentes a frame lleno)*/
-volatile int led_max_pix     = 1800; /* Pixeles maximos por LED (descarta caras y paredes)  */
-volatile int led_max_box     = 80;   /* Lado maximo de cada punto (px)                      */
+volatile int led_min_pix     = 4;    /* Pixeles minimos por LED (equivalentes a frame lleno)*/
+volatile int led_max_pix     = 8000; /* Pixeles maximos por LED (descarta caras y paredes)  */
+volatile int led_max_box     = 160;   /* Lado maximo de cada punto (px)                      */
 volatile int led_deadband    = 20;   /* Zona muerta para comando CENTRADO (px)              */
 volatile int led_invert_x    = 0;    /* 1 = invertir signo de cx                            */
 volatile int led_invert_y    = 0;    /* 1 = invertir signo de cy                            */
