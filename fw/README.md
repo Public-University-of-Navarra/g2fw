@@ -12,6 +12,173 @@ disagree, the code is wrong, or this README is changed first in its own PR.
 - **Serial port (UART0, USB of the DevKit):** 115200 baud. This is the output the tests read.
 - **Firmware version:** taken from the git tags at build time (see *Versions and releases*).
 
+## System architecture (proposal, 16/12/2026)
+
+> **Proposal, pending approval by the group.** Branch `propuesta-arquitectura-esp32`. It replaces
+> the old plan in which the ESP32 sent its measurements to the DSP. If it is approved, the
+> sections below become the contract and the new components get their own issues.
+
+**The ESP32 is the brain of the board.** The DSP only *sees*: it finds the gate in the image and
+sends its position. The ESP32 reads its own sensors, decides what to do and is the only one that
+talks to the flight controller. The flight controller turns our orders into attitude and motor
+commands (its own IMUs keep the drone stable, at a much higher rate than ours).
+
+```text
+camera --> DSP --$GATE, UART1, 30 Hz----> deteccion --> navegacion ---------+
+             \--DSP_SYNC, IO33 (time)---> camera                            |
+                                                                            v
+tof_front, tof_inf, imu INT2 --> seguridad --"stop" (always wins)------> fc_link --UART2--> flight controller
+```
+
+Two paths, each at its own rate:
+
+| Path | Input | Rate | Output |
+|------|-------|------|--------|
+| **Navigation** (slow) | `$GATE` from the DSP | 30 Hz, set by the camera (NTSC) | where to fly to cross the gate |
+| **Safety** (fast) | `tof_front` (INT, 60 Hz), `tof_inf` (up to ~50 Hz), IMU INT2 (free fall / shock) | as soon as each sensor has a new sample | **stop**, which overrides any navigation order |
+
+Every sensor keeps being read at its own rate, as today: nothing waits for the camera. `DSP_SYNC`
+only gives the time of each image, so a gate detection can be matched with the sensor samples
+taken at the same moment.
+
+### When the ESP32 sends a frame to the flight controller
+
+One frame format, one sender (`fc_link`). A frame is sent **as soon as** any of these happens:
+
+1. a new `$GATE` arrives from the DSP (navigation order, no added delay);
+2. `seguridad` detects danger (stop frame, without waiting);
+3. 20 ms have passed with nothing sent (heartbeat, at least 50 Hz: the flight controller side
+   knows the ESP32 is alive; if frames stop arriving, it should stop the drone).
+
+While the danger lasts, every frame carries "stop". From danger to frame on the wire: about
+1-2 ms (plus up to 1.2 ms if a frame is still being sent).
+
+## Planned components (proposal)
+
+They follow the same `begin` / `update` / `get` pattern and do not change any existing component.
+
+| Component | What it does | Uses |
+|-----------|--------------|------|
+| `deteccion` | Reads the `$GATE` frames of the DSP on UART1 RX (IO35), checks header and checksum, keeps the last valid detection and its time. Does not decide anything. | `Serial1`, 115200 |
+| `seguridad` | Checks every new sample of `tof_front` (16 zones), `tof_inf` and the IMU INT2 flag. Raises "stop" if any of them is in danger. | getters of those components |
+| `navegacion` | Turns the last detection into an order (forward, lateral, vertical, yaw rate) with a small state machine. | `deteccion_get()` |
+| `fc_link` | Builds and sends our binary frame to the flight controller on UART2 (IO25), applying the "stop" of `seguridad` above everything. | `Serial2` |
+| `imu` (change) | Also configures the LSM6DSV16X to raise **INT2 (IO18)** on free fall or shock, detected by the IMU itself. Interrupt routine only sets a flag. | INT2, set up once in `imu_begin()` |
+
+Data flow inside `loop()`: sensors `update()` -> `deteccion_update()` -> `seguridad_update()` ->
+`navegacion_update()` -> `fc_link_update()` (sends if one of the three cases above happened).
+
+### deteccion: frame from the DSP (`$GATE`, binary, 14 bytes, little-endian)
+
+Sent by the DSP once per image (30 Hz), **also when there is no gate** (`found = 0`, rest 0).
+DSP code: folder `fm_dsp/`, `led_detect.h`, `led_build_gate_frame()` (version 2; until it is
+merged into `main`, it lives in branch `fm-dsp-v2`).
+
+| Bytes | Field | Type | Meaning |
+|-------|-------|------|---------|
+| 0-1   | header | `0xA5 0x5A` | start of frame |
+| 2-3   | `seq` | uint16 | image number, wraps at 65535 |
+| 4     | `found` | uint8 | 1 = gate (4 LEDs) found, 0 = not found |
+| 5-6   | `cx` | int16 | gate centre - image centre, x, px (negative = left) |
+| 7-8   | `cy` | int16 | same in y, px (positive = down) |
+| 9-10  | `w` | uint16 | apparent gate width, px (bigger = closer) |
+| 11-12 | `h` | uint16 | apparent gate height, px |
+| 13    | checksum | uint8 | XOR of bytes 2 to 12 |
+
+```cpp
+struct deteccion_data_t {
+  uint16_t seq;
+  bool     found;
+  int16_t  cx, cy;      // px, from the image centre
+  uint16_t w, h;        // px
+  uint32_t rx_us;       // micros() when the frame was complete
+};
+
+int deteccion_begin();
+int deteccion_update();  // FW_ERR_BAD_DATA on a bad checksum (frame dropped)
+int deteccion_get(deteccion_data_t *out);
+```
+
+If no valid frame arrives for `DET_TIMEOUT_MS`, `deteccion_get()` reports `found = false`: the DSP
+is considered lost (hung, cable, power), not just "no gate".
+
+### seguridad: fast safety path
+
+| Sensor | ESP32 pin | What the interrupt says | Who decides "danger" |
+|--------|-----------|-------------------------|----------------------|
+| `tof_front` (VL53L8CX) | IO34 | "new 4x4 frame ready" | ESP32: any of the 16 zones < `SEG_FRONT_STOP_MM` |
+| `tof_inf` (VL53L1X) | IO16 | "new measurement ready" | ESP32: distance < `SEG_INF_MIN_MM` |
+| `imu` INT2 (LSM6DSV16X) | IO18 | "free fall or shock" | the IMU itself |
+
+```cpp
+struct seguridad_data_t {
+  bool     stop;         // true = danger, fc_link must send "stop"
+  uint8_t  cause;        // bit0 tof_front, bit1 tof_inf, bit2 imu free fall, bit3 imu shock
+  uint16_t front_min_mm; // closest obstacle ahead, mm
+};
+
+int seguridad_begin();
+int seguridad_update();
+int seguridad_get(seguridad_data_t *out);
+```
+
+### navegacion: from detection to order
+
+| State | When | Order |
+|-------|------|-------|
+| Searching | `found = 0` | stay in place, slow yaw rotation |
+| Aligning | gate seen, far from the centre (`cx`, `cy` large) | lateral and vertical to centre it, little or no forward |
+| Forward | gate centred | forward, slower the bigger the gate looks (`w`) |
+| Crossing | gate was big and centred, then disappears | keep straight for `NAV_CROSS_MS`, then Searching |
+
+A short loss (one or two images) does **not** start Searching: the last order is kept for
+`NAV_LOST_MS`. When the drone is very close, the LEDs leave the image and `found = 0` arrives:
+that is the Crossing state, not a lost gate.
+
+### fc_link: our frame to the flight controller (UART2, binary, 14 bytes, little-endian)
+
+The company that provides the flight controller translates our frame for it, so we define it.
+**To confirm with them:** units, rate, baud rate and what they do when frames stop.
+
+| Bytes | Field | Type | Unit |
+|-------|-------|------|------|
+| 0-1   | header | `0xC3 0x3C` | (different from the DSP frame) |
+| 2-3   | `seq` | uint16 | - |
+| 4-5   | forward (+ ahead) | int16 | mm/s |
+| 6-7   | lateral (+ right) | int16 | mm/s |
+| 8-9   | vertical (+ up) | int16 | mm/s |
+| 10-11 | yaw rate (+ right) | int16 | 0.1 deg/s |
+| 12    | flags | uint8 | bit0 stop, bit1 gate seen, bit2 emergency (IMU) |
+| 13    | checksum | uint8 | XOR of bytes 2 to 12 |
+
+With "stop" set, the four speeds are 0.
+
+### Values to tune in the tests (`// AJUSTAR TRAS PRUEBAS`)
+
+All of them are constants at the top of their component, marked `// AJUSTAR TRAS PRUEBAS`.
+The starting values only make the code work from day one: **none of them is measured yet.**
+
+| Constant | Component | Start value | How to tune it |
+|----------|-----------|-------------|----------------|
+| `IMU_FF_THRESHOLD` | `imu` | ~0.3 g | drop the board onto something soft |
+| `IMU_FF_DURATION_MS` | `imu` | ~30 ms | a short bump must not trigger it |
+| `IMU_SHOCK_THRESHOLD` | `imu` | ~3 g | log the maximum in normal starts and stops, add a margin |
+| `SEG_FRONT_STOP_MM` | `seguridad` | ~500 mm | measure how far the drone (rover first) needs to stop |
+| `SEG_INF_MIN_MM` | `seguridad` | ~200 mm | from take-off and landing tests |
+| `DET_TIMEOUT_MS` | `deteccion` | 200 ms | DSP considered lost after this |
+| `NAV_LOST_MS` | `navegacion` | ~300 ms | keep the last order during short losses |
+| `NAV_CROSS_MS` | `navegacion` | to measure | time to fly through the gate |
+| `NAV_MAX_*` speeds | `navegacion` | low | raise them step by step in the tests |
+
+### Future work (not in the first version)
+
+- `tof_front`: use the VL53L8CX detection thresholds, so the sensor itself raises INT only when
+  a zone is closer than the limit (like the IMU INT2). Same speed, less work for the ESP32.
+- `tof_front`: raise I2C_TOF to 1 MHz (the VL53L8CX supports it; check the pull-ups first).
+  The 4x4 read would go from ~2 ms to under 1 ms.
+- `tof_front`: hardware SYNC with each image of the DSP (pin SYNC_TOF_FRONT, IO14).
+- Orders from the ESP32 to the DSP over UART1 TX (IO32), e.g. calibration.
+
 ## Components
 
 Every component lives in `fw/lib/<name>/` (`<name>.h` + `<name>.cpp`) and follows the same pattern:
@@ -41,7 +208,7 @@ The I2C buses are started once in `main.cpp` (see *Pin mapping*); a library neve
 | `tof_inf`   | VL53L1X               | I2C_SENS       | up to ~50 Hz        | 1 Hz              |
 | `tof_front` | VL53L8CX (4x4 zones)  | I2C_TOF        | 60 Hz               | 1 Hz              |
 | `temp`      | MCP9808               | I2C_SENS       | 1 Hz (polling)      | 1 Hz              |
-| `camera`    | camera, through the DSP | DSP_SYNC pulse | one pulse per image (25 Hz PAL) | 1 Hz |
+| `camera`    | camera, through the DSP | DSP_SYNC pulse | one pulse per image (30 Hz, NTSC) | 1 Hz |
 
 ### imu: accelerometer + gyroscope (LSM6DSV16X)
 
@@ -106,7 +273,8 @@ int temp_get(float *celsius);  // temperature, degC
 
 The camera is wired to the DSP (TI LCDK C6748), **not** to the ESP32. The DSP sends one pulse on
 `DSP_SYNC` at the start of every image. The ESP32 counts these pulses: the count is the image
-number (`n_img`) that will tag every measurement sent to the DSP.
+number (`n_img`). With the proposed architecture it gives the time of each image, so the
+ESP32 can match a gate detection with the sensor samples of the same moment.
 
 ```cpp
 struct camera_data_t {
@@ -153,7 +321,7 @@ Other signals:
 | Component | Signal          | ESP32 pin | Direction              |
 |-----------|-----------------|-----------|------------------------|
 | imu       | INT1_IMU        | IO19      | input (interrupt)      |
-| imu       | INT2_IMU        | IO18      | input (spare)          |
+| imu       | INT2_IMU        | IO18      | input (interrupt, safety: free fall / shock; proposal) |
 | bar       | INT_ALT         | IO17      | input (interrupt)      |
 | tof_inf   | XSHUT_TOF_INF   | IO4       | output, LOW = off      |
 | tof_inf   | INT_TOF_INF     | IO16      | input (pull-up on the SATEL board) |
@@ -178,8 +346,8 @@ Reserved, nobody else uses them:
 | Pins        | Use                                                                   |
 |-------------|-----------------------------------------------------------------------|
 | IO1 / IO3   | UART0: USB of the DevKit, contract serial output                      |
-| IO32 / IO35 | UART1 TX (DSP_LINK_A) / RX (DSP_LINK_B, input only): DSP, 460800 baud |
-| IO25 / IO39 | UART2 TX / RX (input only): Pixhawk flight controller (MAVLink v2)    |
+| IO32 / IO35 | UART1 TX (DSP_LINK_A) / RX (DSP_LINK_B, input only): DSP, **115200 baud** (same as the DSP code) |
+| IO25 / IO39 | UART2 TX / RX (input only): flight controller, our binary frame (`fc_link`); baud rate to confirm with the company |
 
 ## Serial format
 
@@ -259,6 +427,11 @@ FPF-LAB READY
 
 ## Not in this version
 
-The binary frame to the DSP over UART1 (header `0xAA 0x55`, type, length, sequence, data, CRC-16)
-and the MAVLink v2 messages to the Pixhawk over UART2 come later, in their own issues. They will
-use the getters above, so the component APIs do not change.
+The components of *Planned components* (`deteccion`, `seguridad`, `navegacion`, `fc_link` and
+the INT2 change of `imu`) come later, in their own issues, once the architecture proposal is
+approved. They use the getters above, so the existing component APIs do not change.
+
+The old plan of a binary frame from the ESP32 to the DSP (header `0xAA 0x55`, sensor data tagged
+with `n_img`) and of MAVLink v2 messages from the ESP32 to the Pixhawk is replaced by the
+proposal: the DSP only sends detections, and the company translates our frame for the flight
+controller.
