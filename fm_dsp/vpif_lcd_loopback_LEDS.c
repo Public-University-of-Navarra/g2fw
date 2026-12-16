@@ -1,24 +1,16 @@
+#pragma diag_suppress 1
 /**
- * \file  vpif_lcd_loopback_LEDS.c   (v2 - rapida, rama fm-dsp-v2)
- * \brief Captura VPIF (TVP5147) + deteccion de 4 LEDs rojos + salida VGA +
- *        enlace sincronizado UART1 ($GATE) y DSP_SYNC (GP8[12]) hacia ESP32.
+ * \file  vpif_lcd_loopback_LEDS.c   (v2.1, rama fm-dsp-v2)
+ * \brief Captura VPIF (TVP5147) + deteccion rapida de 4 LEDs rojos +
+ *        salida VGA con OSD (FPS + comando) + enlace UART1 ($GATE) y DSP_SYNC.
  *
- * Cambios respecto a la v1:
- *   - La deteccion y el envio de $GATE se hacen NADA MAS llegar cada imagen.
- *     Antes se esperaba a que el VGA mostrase la imagen anterior dos veces
- *     (updated == 3) y eso hacia perder 2 de cada 3 imagenes de la camara.
- *   - El VGA es opcional (LED_VGA_ENABLE) y se refresca 1 de cada
- *     led_vga_every frames, solo si el LCD esta libre; nunca frena la deteccion.
- *   - printf desactivado por defecto: cada printf por CIO PARA la DSP mientras
- *     CCS lo lee (milisegundos). Los tiempos y FPS se ven en led_res sin printf.
- *   - Medida de tiempos con el contador TSCL del C674x.
- *
- * Cambios G2 del 16/12/2026 (rama fm-dsp-v2):
- *   - DSP_CPU_HZ = 300 MHz, que es lo que configura nuestro GEL.
- *   - Trama $GATE binaria de 14 bytes por defecto (GATE_BINARY en led_detect.h).
- *   - LED_DEBUG_OUT sustituye a LED_DEBUG_PRINT: salida de depuracion por la
- *     consola de CCS (1) o por el USB-serie de la LCDK, UART2 (2), con la
- *     trama enviada en hexadecimal y traducida campo a campo.
+ * v2.1 (16/12/2026): version de Mark (OSD, FPS de camara, MHz de la CPU leidos
+ * del PLL) + cambios del grupo:
+ *   - LED_DEBUG_OUT sustituye a LED_DEBUG_PRINT: la trama enviada, en hex y
+ *     traducida, por el mini-USB de la LCDK (UART2) o por la consola de CCS.
+ *   - Mensaje al arrancar y aviso cada segundo si no llegan imagenes de la
+ *     camara (antes no salia nada y parecia que la trama no funcionaba).
+ *   - Frecuencia de respaldo 300 MHz (la del GEL y la de AISgen para la NAND).
  */
 
 #include <stdio.h>
@@ -52,30 +44,25 @@
 #define LED_UART_ENABLE     1
 #endif
 
-/* Baudios UART1 hacia ESP32. 115200 segun el contrato del 26/11 (confirmado
- * 16/12; el README de g2fw que dice 460800 hay que corregirlo).
- * Con 460800 (y el ESP32 con Serial1.begin(460800)) la trama de 36 bytes
- * pasa de 3,1 ms a 0,8 ms. Con 460800 se usa sobremuestreo x13 (error 0,2 %). */
+/* Baudios UART1 hacia ESP32: 115200, el mismo valor en el ESP32 (g2fw). */
 #ifndef LED_UART_BAUD
 #define LED_UART_BAUD       (115200u)
 #endif
 
-/* Salida de depuracion (LABORATORIO): muestra la trama $GATE que se envia al
- * ESP32 (bytes en hex + traduccion), 1 de cada led_print_every frames.
- *   0 = nada. Para volar.
+/* Salida de depuracion (LABORATORIO): la trama $GATE enviada al ESP32 (hex +
+ * traduccion), 1 de cada led_print_every frames, en frames sin refresco VGA.
+ *   0 = nada. OBLIGATORIO 0 si se graba en la NAND y no va a haber CCS
+ *       conectado con LED_DEBUG_OUT 1 (el printf de CCS se cuelga sin depurador).
  *   1 = consola de CCS (printf por CIO). OJO: cada printf PARA la DSP unos ms.
- *   2 = UART2 -> conversor USB-serie FT232 de la propia LCDK (mini-USB).
- *       Monitor serie (PuTTY, Arduino IDE...) a 115200 8N1. Se envia despues
- *       de la deteccion y de la trama, asi que no retrasa al ESP32; como mucho
- *       hace perder 1 imagen por segundo (se ve en drop=).
- * Si con 2 no aparece nada en el monitor serie, probar con 1.               */
+ *   2 = UART2 -> conversor USB-serie FT232 de la LCDK (mini-USB J3). Monitor
+ *       serie a 115200 8N1 (PuTTY, Hercules, Arduino IDE...). Funciona sin CCS.
+ * Si con 2 no aparece nada en el monitor serie, probar con 1.              */
 #ifndef LED_DEBUG_OUT
 #define LED_DEBUG_OUT       2
 #endif
 #define LED_DEBUG_UART_BAUD (115200u)
 
-/* 1 = salida VGA con superposicion (laboratorio). 0 = sin VGA (vuelo):
- * no se convierte a RGB565 y la DSP solo detecta y envia.                 */
+/* 1 = salida VGA con OSD y cruces; 0 = sin VGA (solo deteccion + UART1) */
 #ifndef LED_VGA_ENABLE
 #define LED_VGA_ENABLE      1
 #endif
@@ -85,12 +72,11 @@
 #define CAMERA_PAL          0
 #endif
 
-/* Frecuencia de la CPU para pasar ciclos TSCL a microsegundos.
- * Nuestro GEL (targetConfigs/C6748_LCDK.gel, OnTargetConnect) llama a
- * Core_300MHz_mDDR_150MHz(): CPU a 300 MHz. Si se arranca desde la NAND sin
- * CCS, el GEL no se ejecuta: comprobar entonces el PLL del cargador.        */
-#ifndef DSP_CPU_HZ
-#define DSP_CPU_HZ          (300000000u)
+/* Frecuencia de respaldo si la lectura del PLLC0 da un valor raro. Nuestro GEL
+ * (Core_300MHz_mDDR_150MHz) y la configuracion AISgen de la LCDK para la NAND
+ * ponen la CPU a 300 MHz.                                                  */
+#ifndef DSP_CPU_HZ_DEFAULT
+#define DSP_CPU_HZ_DEFAULT  (300000000u)
 #endif
 
 /* Pin GP8[12] en StarterWare: banco 8 * 16 + pin 12 + 1 (base-1) = 141 */
@@ -100,7 +86,7 @@
 
 #ifdef _TMS320C6X
 #include "dspcache.h"
-#include <c6x.h>                 /* TSCL: contador de ciclos de la CPU */
+#include <c6x.h>
 #define CYCLES_NOW()        (TSCL)
 #else
 #include "cp15.h"
@@ -110,10 +96,8 @@
 #define CYCLES_NOW()        (0u)
 #endif
 
-#define CYCLES_TO_US(c)     ((uint32_t)((c) / (DSP_CPU_HZ / 1000000u)))
-
 /******************************************************************************
-**              MACROS INTERNAS DE VIDEO
+**              MACROS INTERNAS DE VIDEO Y PLLC0
 ******************************************************************************/
 #define I2C_SLAVE_CODEC_ADV7343             (0x2Au)
 #define I2C_SLAVE_CODEC_TVP5147_1_SVIDEO    (0x5Cu)
@@ -137,6 +121,13 @@
 #define OFFSET2                             ((CAPTURE_IMAGE_WIDTH - DISPLAY_IMAGE_WIDTH)/2)
 #define OFFSET                              (CAPTURE_IMAGE_WIDTH * OFFSET1 + OFFSET2)
 
+/* Registros PLLC0 para autodeteccion de MHz de CPU (OSCIN LCDK = 24 MHz) */
+#define PLLC0_PLLCTL                        (SOC_PLLC_0_REGS + 0x100u)
+#define PLLC0_PLLM                          (SOC_PLLC_0_REGS + 0x110u)
+#define PLLC0_PREDIV                        (SOC_PLLC_0_REGS + 0x114u)
+#define PLLC0_PLLDIV1                       (SOC_PLLC_0_REGS + 0x118u)
+#define PLLC0_POSTDIV                       (SOC_PLLC_0_REGS + 0x128u)
+
 /******************************************************************************
 **              PROTOTIPOS
 ******************************************************************************/
@@ -149,6 +140,7 @@ static void LCDIsr(void);
 static void ConvertToRgb(unsigned short *rgb);
 #endif
 
+static uint32_t DetectCpuHz(void);
 static void SetupIntc(void);
 static void SetUpVPIFRx(void);
 static void VPIFIsr(void);
@@ -159,13 +151,16 @@ static void UartSendFrame(const char *buf, int len);
 static void FrameProcess(void);
 #if LED_DEBUG_OUT
 static void DebugOut(const char *frame, int len);
+static void DebugText(const char *txt);
 #endif
 
 /******************************************************************************
 **              VARIABLES GLOBALES
 ******************************************************************************/
+static uint32_t         g_cpu_hz = DSP_CPU_HZ_DEFAULT;
 unsigned int            buffcount = 0, buffcount2;
 volatile unsigned int   captured = 0, processed = 1;
+volatile uint32_t       vpif_isr_frames = 0u;
 unsigned char           buff_luma1[CAPTURE_IMAGE_WIDTH * CAPTURE_IMAGE_HEIGHT];
 unsigned char           buff_luma2[CAPTURE_IMAGE_WIDTH * CAPTURE_IMAGE_HEIGHT];
 unsigned char           buff_chroma1[CAPTURE_IMAGE_WIDTH * CAPTURE_IMAGE_HEIGHT];
@@ -183,6 +178,29 @@ const short             ccCoeff[5] = {0x2000, 0x2BDD, -0x0AC5, -0x1658, 0x3770};
 #endif
 
 /******************************************************************************
+**              AUTODETECCION DE FRECUENCIA CPU EN PLLC0
+******************************************************************************/
+static uint32_t DetectCpuHz(void)
+{
+    uint32_t pllctl  = HWREG(PLLC0_PLLCTL);
+    uint32_t prediv  = HWREG(PLLC0_PREDIV);
+    uint32_t pllm    = HWREG(PLLC0_PLLM);
+    uint32_t postdiv = HWREG(PLLC0_POSTDIV);
+    uint32_t plldiv1 = HWREG(PLLC0_PLLDIV1);
+    uint32_t d_pre   = (prediv  & 0x8000u) ? ((prediv  & 0x1Fu) + 1u) : 1u;
+    uint32_t mult    = (pllm & 0x1Fu) + 1u;
+    uint32_t d_post  = (postdiv & 0x8000u) ? ((postdiv & 0x1Fu) + 1u) : 1u;
+    uint32_t d_sys1  = (plldiv1 & 0x8000u) ? ((plldiv1 & 0x1Fu) + 1u) : 1u;
+    uint32_t hz;
+
+    if ((pllctl & 0x1u) == 0u) return 24000000u; /* Modo bypass OSCIN 24 MHz */
+
+    hz = (24000000u / d_pre) * mult / d_post / d_sys1;
+    if (hz < 24000000u || hz > 600000000u) return DSP_CPU_HZ_DEFAULT;
+    return hz;
+}
+
+/******************************************************************************
 **              MAIN
 ******************************************************************************/
 int main(void)
@@ -198,8 +216,9 @@ int main(void)
 #ifdef _TMS320C6X
     CacheEnableMAR((unsigned int)0xC0000000u, (unsigned int)0x10000000u);
     CacheEnable(L1PCFG_L1PMODE_32K | L1DCFG_L1DMODE_32K);
-    TSCL = 0;                    /* arranca el contador de ciclos */
+    TSCL = 0;
 #endif
+    g_cpu_hz = DetectCpuHz();
 
     buff_luma[0]   = buff_luma1;
     buff_luma[1]   = buff_luma2;
@@ -220,8 +239,25 @@ int main(void)
     PSCModuleControl(SOC_PSC_1_REGS, HW_PSC_VPIF, PSC_POWERDOMAIN_ALWAYS_ON,
                      PSC_MDCTL_NEXT_ENABLE);
 
-    /* Configurar DSP_SYNC (GP8[12]) y UART1 */
+    /* Configurar DSP_SYNC (GP8[12]), UART1 y (si LED_DEBUG_OUT 2) UART2 */
     SetUpSyncAndUart();
+
+#if LED_DEBUG_OUT
+    /* Si esto aparece, la salida de depuracion funciona aunque todavia no
+     * llegue ninguna imagen de la camara. */
+    {
+        char msg[200];
+        sprintf(msg, "\r\n[DSP] fm-dsp-v2 arrancada. CPU %lu MHz. UART1->ESP32 a %lu baudios, "
+#if GATE_BINARY
+                "trama $GATE binaria de 14 bytes."
+#else
+                "trama $GATE ASCII de 36 bytes."
+#endif
+                " Esperando imagenes de la camara...\r\n",
+                (unsigned long)(g_cpu_hz / 1000000u), (unsigned long)LED_UART_BAUD);
+        DebugText(msg);
+    }
+#endif
 
     /* Configurar interrupciones DSP */
     SetupIntc();
@@ -271,50 +307,78 @@ int main(void)
     buffcount++;
     buffcount2 = buffcount - 1u;
 
-    /* Bucle principal: procesar cada imagen en cuanto la entrega la ISR */
     while (1)
     {
+#if LED_DEBUG_OUT
+        /* Esperar la siguiente imagen. Si pasa 1 s sin ninguna, avisar: sin
+         * imagenes no se envia ninguna trama $GATE ni pulso DSP_SYNC. */
+        uint32_t t_wait = CYCLES_NOW();
+        while (!captured)
+        {
+            if ((uint32_t)(CYCLES_NOW() - t_wait) > g_cpu_hz)
+            {
+                DebugText("[DSP] Sin imagenes de la camara (VPIF): revisar que la "
+                          "camara este alimentada, el RCA en J9 y NTSC/PAL "
+                          "(CAMERA_PAL). Sin imagen no se envia $GATE.\r\n");
+                t_wait = CYCLES_NOW();
+            }
+        }
+#else
         while (!captured);
+#endif
         captured = 0u;
 
         FrameProcess();
 
-        processed = 1u;          /* la ISR ya puede entregar la siguiente */
+        processed = 1u;
     }
 }
 
 /******************************************************************************
 **              PROCESADO DE FOTOGRAMA
-**  Orden: 1) detectar  2) trama + UART + bajar DSP_SYNC  3) VGA (si toca)
-**  Asi la latencia hasta el ESP32 no incluye la conversion a RGB565.
+**  1) Detectar en YCbCr  2) Enviar trama fija UART1 + bajar DSP_SYNC
+**  3) Actualizar VGA + OSD (si toca)  4) printf diferido (si no hay VGA)
 ******************************************************************************/
 static void FrameProcess(void)
 {
-#if LED_DEBUG_OUT
-    int print_every;
-#endif
-    static uint16_t gate_seq   = 0u;
-    static uint32_t t_last     = 0u;
-    static int      first      = 1;
+    static uint16_t gate_seq      = 0u;
+    static uint32_t win_t0        = 0u;
+    static uint32_t win_proc_f0   = 0u;
+    static uint32_t win_cam_f0    = 0u;
+    static int      win_init      = 1;
     char            gate_frame[GATE_FRAME_MAX];
     int             len;
-    uint32_t        t0, t1, t2;
-    unsigned short  *rgb       = 0;
-    int             vga_now    = 0;
-    int             mask_now   = 0;
+    uint32_t        t0, t1, t2, dt, cpu_mhz;
+    unsigned short  *rgb          = 0;
+    int             vga_now       = 0;
+    int             mask_now      = 0;
 
     t0 = CYCLES_NOW();
-    if (!first) {
-        led_res.t_period_us = CYCLES_TO_US(t0 - t_last);
-        if (led_res.t_period_us > 0u)
-            led_res.fps_x10 = 10000000u / led_res.t_period_us;
+    cpu_mhz = g_cpu_hz / 1000000u;
+    if (cpu_mhz == 0u) cpu_mhz = 1u;
+
+    if (win_init) {
+        win_t0      = t0;
+        win_proc_f0 = led_res.frame;
+        win_cam_f0  = vpif_isr_frames;
+        win_init    = 0;
+    } else {
+        dt = t0 - win_t0;
+        if (dt >= (g_cpu_hz >> 1)) { /* Ventana de 0,5 s para FPS estables */
+            uint32_t ms = dt / (g_cpu_hz / 1000u);
+            uint32_t d_proc = led_res.frame - win_proc_f0;
+            uint32_t d_cam  = vpif_isr_frames - win_cam_f0;
+            if (ms > 0u) {
+                led_res.fps_x10     = (d_proc * 10000u) / ms;
+                led_res.cam_fps_x10 = (d_cam  * 10000u) / ms;
+            }
+            win_t0      = t0;
+            win_proc_f0 = led_res.frame;
+            win_cam_f0  = vpif_isr_frames;
+        }
     }
-    first  = 0;
-    t_last = t0;
 
 #if LED_VGA_ENABLE
-    /* Solo se dibuja si el LCD ya muestra el ultimo buffer escrito (el otro
-     * esta libre) y toca refrescar. Si no, este frame se salta el VGA.     */
     {
         int every = led_vga_every;
         if (every > 0 && updated == 3u && (led_res.frame % (uint32_t)every) == 0u) {
@@ -323,7 +387,7 @@ static void FrameProcess(void)
             updated  = 0u;
             rgb      = pingpong ? videoTopRgb1 : videoTopRgb2;
             mask_now = (led_show_mask != 0);
-            if (mask_now) ConvertToRgb(rgb);  /* modo depuracion: mascara encima */
+            if (mask_now) ConvertToRgb(rgb);
         }
     }
 #endif
@@ -334,7 +398,7 @@ static void FrameProcess(void)
                DISPLAY_IMAGE_WIDTH, DISPLAY_IMAGE_HEIGHT,
                mask_now ? rgb : 0, &led_res);
 
-    /* 2. Trama $GATE de longitud fija */
+    /* 2. Construir trama $GATE de longitud fija */
     len = led_build_gate_frame(&led_res, gate_seq++, gate_frame);
 
 #if LED_UART_ENABLE
@@ -346,47 +410,56 @@ static void FrameProcess(void)
 #endif
 
     t1 = CYCLES_NOW();
-    led_res.t_detect_us = CYCLES_TO_US(t1 - t0);
+    led_res.t_detect_us = (t1 - t0) / cpu_mhz;
 
 #if LED_VGA_ENABLE
-    /* 4. VGA (fuera del camino critico) */
+    /* 4. VGA + OSD (fuera del camino critico hacia ESP32) */
     if (vga_now) {
         if (!mask_now) ConvertToRgb(rgb);
         led_draw(rgb, DISPLAY_IMAGE_WIDTH, DISPLAY_IMAGE_HEIGHT, &led_res);
 #ifdef _TMS320C6X
         CacheWBInv((unsigned int)rgb, DISPLAY_IMAGE_WIDTH * DISPLAY_IMAGE_HEIGHT * 2);
 #endif
-        display_buff_1 = pingpong;   /* 1 -> Rgb_buffer1, 0 -> Rgb_buffer2 */
+        display_buff_1 = pingpong;
         changed        = 1u;
         pingpong       = !pingpong;
     }
 #else
-    (void)rgb; (void)vga_now; (void)mask_now;
+    (void)rgb; (void)mask_now; (void)vga_now;
 #endif
 
     t2 = CYCLES_NOW();
-    led_res.t_total_us = CYCLES_TO_US(t2 - t0);
+    led_res.t_total_us = (t2 - t0) / cpu_mhz;
 
 #if LED_DEBUG_OUT
-    /* 5. Depuracion: lo que se acaba de mandar al ESP32, 1 de cada N frames */
-    print_every = led_print_every;
-    if (print_every > 0 && (led_res.frame % (uint32_t)print_every) == 0u)
-        DebugOut(gate_frame, len);
+    /* 5. Depuracion diferida a frames sin refresco VGA para no bloquear LCDC:
+     *    lo que se acaba de mandar al ESP32, 1 de cada led_print_every frames */
+    {
+        int print_every = led_print_every;
+        if (!vga_now && print_every > 0 &&
+            (led_res.frame % (uint32_t)print_every) == 0u) {
+            DebugOut(gate_frame, len);
+        }
+    }
 #endif
 }
 
 #if LED_DEBUG_OUT
+/* Texto por la salida de depuracion elegida (UART2 o consola de CCS) */
+static void DebugText(const char *txt)
+{
+#if LED_DEBUG_OUT == 2
+    while (*txt) UARTCharPut(SOC_UART_2_REGS, (unsigned char)*txt++);
+#else
+    printf("%s", txt);
+#endif
+}
+
 static void DebugOut(const char *frame, int len)
 {
-    static char dbg[256];
-    int n = led_debug_format(dbg, frame, len, &led_res);
-#if LED_DEBUG_OUT == 2
-    int k;
-    for (k = 0; k < n; k++) UARTCharPut(SOC_UART_2_REGS, (unsigned char)dbg[k]);
-#else
-    (void)n;
-    printf("%s", dbg);
-#endif
+    static char dbg[320];
+    led_debug_format(dbg, frame, len, &led_res);
+    DebugText(dbg);
 }
 #endif
 
@@ -410,7 +483,6 @@ static void SetUpSyncAndUart(void)
     unsigned int overSamp;
 #endif
 
-    /* Encender modulo GPIO y configurar PINMUX18[15:12] = 0x8 -> GP8[12] */
     PSCModuleControl(SOC_PSC_1_REGS, HW_PSC_GPIO, PSC_POWERDOMAIN_ALWAYS_ON,
                      PSC_MDCTL_NEXT_ENABLE);
     HWREG(SOC_SYSCFG_0_REGS + SYSCFG0_PINMUX(18)) =
@@ -432,7 +504,7 @@ static void SetUpSyncAndUart(void)
 #endif
 
 #if LED_DEBUG_OUT == 2
-    /* UART2 -> FT232 (USB-serie de la LCDK), solo para depuracion.
+    /* UART2 -> FT232 (USB-serie de la LCDK, mini-USB J3), solo depuracion.
      * Sus pines se comparten con I2C1/SPI1, que no usamos (video va por I2C0). */
     PSCModuleControl(SOC_PSC_1_REGS, HW_PSC_UART2, PSC_POWERDOMAIN_ALWAYS_ON,
                      PSC_MDCTL_NEXT_ENABLE);
@@ -445,9 +517,6 @@ static void SetUpSyncAndUart(void)
 }
 
 #if LED_UART_ENABLE
-/* La trama tiene siempre la misma longitud -> este envio tarda siempre lo
- * mismo: GATE_FRAME_LEN * 10 bits / baudios (binaria 14 B @115200 = 1,2 ms;
- * ASCII 36 B @115200 = 3,1 ms).                                            */
 static void UartSendFrame(const char *buf, int len)
 {
     int k;
@@ -456,7 +525,6 @@ static void UartSendFrame(const char *buf, int len)
     for (k = 0; k < len; k++) {
         UARTCharPut(SOC_UART_1_REGS, (uint8_t)buf[k]);
     }
-    /* Esperar a que salga el ultimo bit de parada antes de bajar DSP_SYNC */
     while (((HWREG(SOC_UART_1_REGS + UART_LSR) & UART_LSR_TEMT) == 0u) && (--guard > 0u));
 }
 #endif
@@ -533,9 +601,10 @@ static void VPIFIsr(void)
     IntEventClear(SYS_INT_VPIF_INT);
 #endif
 
+    vpif_isr_frames++;
+
     if (!processed)
     {
-        /* La DSP aun no ha terminado la imagen anterior: se descarta esta */
         led_res.dropped++;
         VPIFInterruptStatusClear(SOC_VPIF_0_REGS, VPIF_FRAMEINT_CH0);
         return;
@@ -617,4 +686,4 @@ static void LCDIsr(void)
         }
     }
 }
-#endif
+#endif

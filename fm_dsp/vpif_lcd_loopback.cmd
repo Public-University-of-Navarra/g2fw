@@ -10,6 +10,12 @@
 -stack 0x1000
 -heap 0x1000
 
+// Modelo de inicializacion ROM (-c = --rom_model). Necesario para grabar el
+// programa en la NAND y arrancar sin CCS: con --ram_model (-cr) las variables
+// globales con valor inicial no se inicializan al arrancar desde la NAND.
+// Ver fm_dsp/LEEME_NAND.md.
+--rom_model
+
 // ============================================================================
 //                         Specify the System Memory Map
 // ============================================================================
