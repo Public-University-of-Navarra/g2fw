@@ -42,6 +42,7 @@ The I2C buses are started once in `main.cpp` (see *Pin mapping*); a library neve
 | `tof_front` | VL53L8CX (4x4 zones)  | I2C_TOF        | 60 Hz               | 1 Hz              |
 | `temp`      | MCP9808               | I2C_SENS       | 1 Hz (polling)      | 1 Hz              |
 | `camera`    | camera, through the DSP | DSP_SYNC pulse | one pulse per image (25 Hz PAL) | 1 Hz |
+| `log_web`   | WiFi access point + web page | WiFi (no pins) | - | 1 Hz |
 
 ### imu: accelerometer + gyroscope (LSM6DSV16X)
 
@@ -117,6 +118,41 @@ struct camera_data_t {
 int camera_begin();
 int camera_update();  // FW_ERR_TIMEOUT if no pulse arrived in the last 1 s
 int camera_get(camera_data_t *out);
+```
+
+### log_web: the serial log on a web page (ESP32 as WiFi access point)
+
+Every line of `main.cpp` is written through `Log` (`Log.printf(...)`, `Log.println(...)`) instead
+of `Serial`. `Log` sends **the same bytes** to the serial port (VnV does not change) and also keeps
+the last 8 KB for the page. Debugging without a USB cable, e.g. with the board on the rover.
+
+- **WiFi network:** `DRON-G2`, password `dronG2log` (WPA2), channel 6, up to 4 devices. It has no
+  internet: if the phone asks, choose to stay connected.
+- **Page:** `http://192.168.4.1`. Live log (asks every 250 ms), one colour per component, `ERR`
+  lines in red, filter by component, search, pause, optional time of arrival, download as `.txt`.
+  It warns when the ESP32 reboots and when lines were lost because the page fell behind.
+- **API of the page:** `GET /log?desde=<n>&id=<boot id>` returns, as plain text, the bytes logged
+  since byte `<n>`. Headers: `X-Total` (next `<n>`), `X-Id` (boot id), `X-Perdidos` (bytes that
+  were already overwritten), `X-Reinicio` (the ESP32 rebooted).
+- **Never stops `loop()`:** the web server runs in its own FreeRTOS task on core 0 (the WiFi core);
+  `loop()` runs on core 1. Both share the 8 KB buffer through a mutex held only for a `memcpy`.
+- **Power:** with WiFi on, the ESP32 draws current peaks of several hundred mA on 3V3.
+- Name, password, channel and buffer size are constants at the top of `log_web.cpp`.
+
+```cpp
+class LogWeb : public Print { ... };  // write() = Serial + buffer of the page
+extern LogWeb Log;
+
+struct log_web_data_t {
+  uint8_t  clients;   // devices connected to the access point
+  uint32_t bytes;     // bytes logged since boot
+  uint32_t requests;  // HTTP requests served since boot
+};
+
+int log_web_begin();   // starts the access point and the server task; FW_ERR_NOT_FOUND if the
+                       // access point does not start (the rest of the firmware keeps working)
+int log_web_update();  // nothing to do: the server task does the work
+int log_web_get(log_web_data_t *out);
 ```
 
 ## Error codes
@@ -209,6 +245,7 @@ FPF-LAB READY
 [tof_front] mm=1200
 [temp] c=21.50
 [camera] frames=25
+[log_web] clientes=1
 [temp] ERR code=2
 [camera] ERR code=2
 ```
