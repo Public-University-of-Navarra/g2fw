@@ -24,9 +24,12 @@
 #endif
 
 /* Salida de depuracion:
- *   0 = desactivada (OBLIGATORIO 0 para NAND/vuelo sin depurador CCS)
- *   1 = consola CCS (printf por CIO; detiene brevemente la DSP)
- *   2 = UART2 -> mini-USB J3 (FT232) a 115200 8N1 (funciona sin CCS) */
+ *   0 = desactivada (imagen definitiva de vuelo)
+ *   1 = consola CCS (printf por CIO; detiene la DSP y SE CUELGA sin CCS:
+ *       nunca grabar en NAND con 1)
+ *   2 = UART2 -> mini-USB J3 (FT232) a 115200 8N1. Funciona sin CCS y no
+ *       bloquea: el texto va a una cola que se vacia mientras se espera
+ *       la siguiente imagen. Valido para NAND en pruebas de tierra. */
 #ifndef LED_DEBUG_OUT
 #define LED_DEBUG_OUT       2
 #endif
@@ -92,7 +95,9 @@ typedef struct {
     int      frame_x0, frame_y0, frame_x1, frame_y1; /* Caja del marco 4 LEDs*/
     int      img_cx, img_cy; /* Centro en pantalla (0..639, 0..479) para VGA */
     int      cx, cy;         /* Centro respecto al centro de imagen (trama)  */
-    int      w, h;           /* Ancho y alto aparentes del marco (px)        */
+    int      w, h;           /* Ancho y alto del marco (px). Con led_wh_edges=1:
+                              * media de las aristas sup/inf (w) e izq/der (h),
+                              * no cambia al girar la imagen. Con 0: caja.   */
     char     cmd;            /* Diagnostico local: U, D, L, R, C, N          */
 
     /* Telemetria (visible en Expressions, OSD VGA y salida de depuracion) */
@@ -103,6 +108,15 @@ typedef struct {
     uint32_t cam_fps_x10;    /* Refresco real de camara VPIF x10             */
     uint32_t fps_x10;        /* Frames procesados/s x10 (300 = 30.0)         */
     uint32_t dropped;        /* Frames de camara descartados por la ISR      */
+
+    /* Sonda de color para calibrar (media 4x4 px en led_probe_x/y) */
+    int      probe_y, probe_cb, probe_cr;
+
+    /* Diagnostico de cuelgues de imagen (contadores acumulados) */
+    uint32_t lcd_errors;     /* Subdesbordamientos/perdidas de sincronismo LCDC */
+    uint32_t vga_resets;     /* Rearranques del LCDC por VGA congelada        */
+    uint32_t vpif_restarts;  /* Rearranques de captura VPIF (1 s sin imagen)  */
+    uint32_t dbg_lost;       /* Caracteres de depuracion descartados (cola llena) */
 } led_result_t;
 
 /******************************************************************************
@@ -142,6 +156,12 @@ extern volatile int led_par2_tol;
 extern volatile int led_diag_tol;
 extern volatile int led_size_ratio;
 extern volatile int led_min_side_px;
+
+/* Medida de w/h y sonda de color para calibracion */
+extern volatile int led_wh_edges;
+extern volatile int led_probe_enable;
+extern volatile int led_probe_x;
+extern volatile int led_probe_y;
 
 /******************************************************************************
 **              API PUBLICA DE DETECCION

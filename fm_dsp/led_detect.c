@@ -5,10 +5,12 @@
  *        agrupacion por tramos horizontales, modo campo unico, ROI y
  *        seleccion de cuarteta rectangular con perspectiva invariante a rotacion).
  */
+#include <math.h>
 #include "led_detect.h"
 
 /******************************************************************************
 **              PARAMETROS CALIBRABLES EN VIVO (CCS -> Expressions)
+**  Guia de ajuste y perfiles recomendados: readme-dsp-hibrido.md, seccion 4.
 ******************************************************************************/
 volatile int led_y_min       = 55;   /* Brillo minimo (55 rojos oscuros; 100+ LEDs fuertes) */
 volatile int led_cr_min      = 150;  /* Rojo minimo (original: 150, estricto: 170)          */
@@ -24,7 +26,7 @@ volatile int led_invert_x    = 0;    /* 1 = invertir signo de cx                
 volatile int led_invert_y    = 0;    /* 1 = invertir signo de cy                            */
 volatile int led_chroma_swap = 0;    /* 1 si el plano de croma viene como Cr Cb             */
 volatile int led_show_mask   = 0;    /* 1 = pinta en azul los pixeles aceptados en VGA      */
-volatile int led_osd_enable  = 1;    /* 1 = dibuja barra superior con FPS y comando en VGA  */
+volatile int led_osd_enable  = 1;    /* 1 = barras OSD: arriba FPS/comando, abajo sonda/err */
 volatile int led_print_every = 30;   /* Depuracion cada N frames (30 = 1 vez/s)             */
 
 volatile int led_field_only  = 1;    /* 1 = solo filas pares (un campo): x2 rapido          */
@@ -43,6 +45,13 @@ volatile int led_par2_tol    = -1;   /* Segundo par opuesto (-1=libre por perspe
 volatile int led_diag_tol    = 200;  /* Diferencia max de diagonales (x1000 de la suma)     */
 volatile int led_size_ratio  = 4;    /* Pixeles del LED mayor <= N x los del menor (<=0 off)*/
 volatile int led_min_side_px = 10;   /* Lado minimo entre LEDs consecutivos del marco (px)  */
+
+/* Medida del tamano y calibracion de color */
+volatile int led_wh_edges    = 1;    /* 1 = w/h por aristas reales (no cambia al girar);    */
+                                     /* 0 = caja alineada con la pantalla (version previa) */
+volatile int led_probe_enable = 1;   /* 1 = mide Y/Cb/Cr en led_probe_x/y (OSD y depuracion)*/
+volatile int led_probe_x     = 320;  /* Punto de la sonda (por defecto la cruz blanca      */
+volatile int led_probe_y     = 240;  /* del centro de la pantalla)                         */
 
 led_result_t led_res;
 
@@ -372,6 +381,28 @@ void led_detect(const unsigned char * restrict Y,
     res->w        = res->h        = 0;
     res->cmd      = CMD_NADA;
 
+    /* Sonda de color: media de un cuadrado de 4x4 px en (led_probe_x, led_probe_y).
+     * Se apunta la camara para que un LED quede en ese punto y se leen Y/Cb/Cr
+     * en el OSD o en la depuracion para fijar los umbrales de color. */
+    if (led_probe_enable) {
+        int px = led_probe_x, py = led_probe_y, sy_, s_y = 0, s_cb = 0, s_cr = 0;
+        if (px < 0) px = 0;
+        if (px > disp_w - 4) px = disp_w - 4;
+        if (py < 0) py = 0;
+        if (py > disp_h - 4) py = disp_h - 4;
+        px &= ~1;
+        for (sy_ = 0; sy_ < 4; sy_++) {
+            const unsigned char *pY = Y + (py + sy_ + y_off) * stride + x_off + px;
+            const unsigned char *pC = C + (py + sy_ + y_off) * stride + x_off + px;
+            s_y  += pY[0] + pY[1] + pY[2] + pY[3];
+            s_cb += pC[ob] + pC[2 + ob];
+            s_cr += pC[orr] + pC[2 + orr];
+        }
+        res->probe_y  = s_y  >> 4;
+        res->probe_cb = s_cb >> 3;
+        res->probe_cr = s_cr >> 3;
+    }
+
     if (led_roi_enable && led_roi_valid) {
         rx0 = led_roi_nx0; ry0 = led_roi_ny0;
         rx1 = led_roi_nx1; ry1 = led_roi_ny1;
@@ -510,8 +541,32 @@ void led_detect(const unsigned char * restrict Y,
     res->cy       = res->img_cy - (disp_h / 2);
     if (led_invert_x) res->cx = -res->cx;
     if (led_invert_y) res->cy = -res->cy;
-    res->w   = sw;
-    res->h   = sh;
+
+    if (led_wh_edges) {
+        /* Orden canonico: arista sup = 0->1, der = 1->2, inf = 2->3, izq = 3->0.
+         * w = media de sup e inf, h = media de izq y der: con el dron alabeado
+         * la caja alineada crece (25 deg: 200x150 -> 245x221) y el ESP32
+         * creeria que la puerta esta mas cerca; las aristas no cambian. */
+        float e[LED_N], hor02 = 0.0f, ver02 = 0.0f, a02, a13;
+        for (j = 0; j < LED_N; j++) {
+            int nj = (j + 1) & 3;
+            float dx = (float)(best_q[nj].x - best_q[j].x);
+            float dy = (float)(best_q[nj].y - best_q[j].y);
+            e[j] = sqrtf(dx * dx + dy * dy);
+            if ((j & 1) == 0) {
+                hor02 += (dx < 0.0f) ? -dx : dx;
+                ver02 += (dy < 0.0f) ? -dy : dy;
+            }
+        }
+        a02 = (e[0] + e[2]) * 0.5f;
+        a13 = (e[1] + e[3]) * 0.5f;
+        /* w = pareja de aristas mas horizontal (valido hasta 45 deg de alabeo) */
+        if (hor02 >= ver02) { res->w = (int)(a02 + 0.5f); res->h = (int)(a13 + 0.5f); }
+        else                { res->w = (int)(a13 + 0.5f); res->h = (int)(a02 + 0.5f); }
+    } else {
+        res->w = sw;
+        res->h = sh;
+    }
     res->cmd = led_command(res->cx, res->cy, led_deadband);
 
     m = led_roi_margin + ((sw > sh ? sw : sh) >> 1) + max_box / 2;

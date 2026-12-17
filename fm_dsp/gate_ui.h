@@ -9,6 +9,9 @@
 
 #include "led_detect.h"
 
+/* Tamano del buffer de texto de gate_debug_format (peor caso medido 349 B) */
+#define GATE_DEBUG_MAX      512
+
 int gate_build_frame(const led_result_t *res, uint16_t seq, char *out);
 
 #if LED_VGA_ENABLE

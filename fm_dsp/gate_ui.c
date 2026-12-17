@@ -169,6 +169,23 @@ static void vga_draw_osd(unsigned short *img, int w, int h, const led_result_t *
         sprintf(line_cmd, "IR:%s", led_cmd_name(res->cmd));
     }
     vga_draw_text(img, w, h, 280, 4, line_cmd, 2, cmd_color);
+
+    /* Barra inferior de calibracion: color medido en la sonda (cuadrado
+     * blanco) y contadores de errores de imagen (LCD/VGA/CAM = 0 es lo normal) */
+    if (led_probe_enable) {
+        char line_probe[48];
+        char line_err[48];
+        vga_fill_rect(img, w, h, 0, h - 22, w, h, RGB565_NEGRO);
+        sprintf(line_probe, "SONDA Y:%d CB:%d CR:%d", res->probe_y, res->probe_cb, res->probe_cr);
+        vga_draw_text(img, w, h, 8, h - 18, line_probe, 2, RGB565_BLANCO);
+        sprintf(line_err, "LCD:%lu VGA:%lu CAM:%lu",
+                (unsigned long)(res->lcd_errors % 100000u),
+                (unsigned long)(res->vga_resets % 1000u),
+                (unsigned long)(res->vpif_restarts % 1000u));
+        vga_draw_text(img, w, h, 330, h - 18, line_err, 2,
+                      (res->lcd_errors || res->vga_resets || res->vpif_restarts)
+                      ? RGB565_AMARILLO : RGB565_VERDE);
+    }
 }
 
 void vga_draw_overlay(unsigned short *img, int w, int h, const led_result_t *res)
@@ -176,6 +193,12 @@ void vga_draw_overlay(unsigned short *img, int w, int h, const led_result_t *res
     int j;
     if (!img) return;
     vga_cross(img, w, h, w / 2, h / 2, 6, RGB565_BLANCO);
+
+    /* Cuadrado blanco donde mide la sonda de color (4x4 px) */
+    if (led_probe_enable) {
+        int px = led_probe_x & ~1, py = led_probe_y;
+        vga_rect(img, w, h, px - 3, py - 3, px + 7, py + 7, RGB565_BLANCO);
+    }
 
     /* Caja verde ajustada al tamano real de cada LED detectado */
     for (j = 0; j < res->n_leds; j++) {
@@ -303,12 +326,20 @@ int gate_debug_format(char *buf, const char *frame, int len, const led_result_t 
                  len > 2 ? len - 2 : len, frame);
     (void)i;
 #endif
-    p += sprintf(p, "\r\n       %s | cam=%lu.%lu dsp=%lu.%lu fps | det=%luus tot=%luus drop=%lu roi=%d\r\n\r\n",
+    p += sprintf(p, "\r\n       %s | cam=%lu.%lu dsp=%lu.%lu fps | det=%luus tot=%luus drop=%lu roi=%d",
                  led_cmd_name(res->cmd),
                  (unsigned long)(res->cam_fps_x10 / 10u), (unsigned long)(res->cam_fps_x10 % 10u),
                  (unsigned long)(res->fps_x10 / 10u), (unsigned long)(res->fps_x10 % 10u),
                  (unsigned long)res->t_detect_us, (unsigned long)res->t_total_us,
                  (unsigned long)res->dropped, res->roi_used);
+    /* Calibracion (sonda de color) y diagnostico de cuelgues:
+     *   lcd = errores del LCDC (FIFO vacia / sincronismo), vga = rearranques
+     *   por VGA congelada, vpif = rearranques de captura, perdidos = texto
+     *   de depuracion descartado */
+    p += sprintf(p, "\r\n       sonda Y=%d Cb=%d Cr=%d | lcd=%lu vga=%lu vpif=%lu perdidos=%lu\r\n\r\n",
+                 res->probe_y, res->probe_cb, res->probe_cr,
+                 (unsigned long)res->lcd_errors, (unsigned long)res->vga_resets,
+                 (unsigned long)res->vpif_restarts, (unsigned long)res->dbg_lost);
     return (int)(p - buf);
 }
 #endif /* LED_DEBUG_OUT */

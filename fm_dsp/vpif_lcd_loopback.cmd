@@ -2,6 +2,8 @@
 // Linker Command File - Dron G2 (TMS320C6748 LCDK) - Version hibrida
 // Configurar ABI eabi y --zero_init=on en Project Properties.
 // (Si fijas -stack, -heap o --rom_model en CCS, no pongas valores distintos.)
+// Comprobar en el .map tras compilar: .vecs, .stack, .text:fast en 0x118xxxxx
+// (L2) y los buffers de video (.far) en 0xC0xxxxxx (DDR2).
 // ============================================================================
 -stack 0x2000
 -heap  0x1000
@@ -26,11 +28,19 @@ MEMORY
 // ============================================================================
 SECTIONS
 {
-    /* Secciones criticas en SRAM interna L2 (mantener cache L2 desactivada) */
+    /* Secciones criticas en SRAM interna L2 (mantener cache L2 desactivada).
+     * Ocupan una parte pequena de los 256 KB. El resto del codigo en DDR2 va
+     * rapido porque pasa por la cache L1P; lo que de verdad compite en la DDR2 son
+     * los buffers de video (VPIF escribe, LCDC lee, CPU lee/escribe), y eso
+     * se resuelve con el arbitraje PBBPR en main(), no moviendo codigo. */
     .vecs: align=1024 > L2                    /* Vectores de interrupcion ISTP */
     .stack            > L2                    /* Pila del sistema (8 KB)       */
     .text:fast
     {
+        /* La conversion RGB565 esta en la subseccion .text:intrinsic
+         * (#pragma CODE_SECTION en cbcr422sp_to_rgb565_dsp.c): se nombra
+         * explicitamente para asegurar que acaba en L2 */
+        cbcr422sp_to_rgb565_dsp.obj(.text:intrinsic)
         cbcr422sp_to_rgb565_dsp.obj(.text)
         led_detect.obj(.text)                 /* Deteccion en SRAM interna L2  */
     }                 > L2

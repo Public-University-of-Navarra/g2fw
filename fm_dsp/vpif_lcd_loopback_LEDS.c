@@ -4,6 +4,14 @@
  * \brief Control de hardware DSP (TMS320C6748 LCDK): captura VPIF (TVP5147),
  *        salida VGA (LCDC) con intercambio atomico de buffers y CacheInv fuera
  *        de VPIFIsr, UART1 + DSP_SYNC hacia ESP32 y depuracion UART2/CCS.
+ *
+ *        Robustez frente a cuelgues de imagen:
+ *        - Arbitraje de la DDR2 (PBBPR = 0x20) para que el LCDC no se quede
+ *          sin datos cuando VPIF, LCDC y CPU acceden a la vez.
+ *        - Rearranque del LCDC ante subdesbordamiento/perdida de sincronismo
+ *          y vigilante si la VGA deja de refrescarse.
+ *        - Rearranque de la captura VPIF tras 1 s sin imagenes.
+ *        - Depuracion por UART2 sin esperas (cola vaciada en tiempo libre).
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -59,6 +67,31 @@
 
 #define CYCLES_NOW()                        (TSCL)
 
+/* Controlador DDR2: PBBPR (Peripheral Bus Burst Priority). PR_OLD_COUNT = 0x20
+ * (reset 0xFF) limita cuanto puede esperar la peticion mas antigua; es el
+ * ajuste que usa Linux en la LCDK (da850) para evitar subdesbordamientos del LCDC. */
+#define DDR2_PBBPR_REG                      (0xB0000020u)
+#define DDR2_PBBPR_VALUE                    (0x20u)
+
+/* LCDC (revision 1 de OMAP-L138/C6748), registros usados directamente */
+#define LCDC_STAT_REG                       (SOC_LCDC_0_REGS + 0x08u)
+#define LCDC_RASTER_CTRL_REG                (SOC_LCDC_0_REGS + 0x28u)
+#define LCDC_RASTER_LCDEN                   (0x001u) /* RASTER_CTRL bit 0   */
+#define LCDC_RASTER_SL_EN                   (0x020u) /* bit 5: int. sincr.  */
+#define LCDC_RASTER_FUF_EN                  (0x040u) /* bit 6: int. FIFO    */
+#define LCDC_STAT_SYNC_LOST                 (0x004u) /* LCD_STAT bit 2      */
+#define LCDC_STAT_FIFO_UNDERFLOW            (0x020u) /* LCD_STAT bit 5      */
+
+/* Vigilantes (en frames de camara, 30 = 1 s) */
+#define VGA_WATCHDOG_FRAMES                 (15u)    /* VGA sin refrescar 0,5 s */
+
+#ifndef UART_THR
+#define UART_THR                            (0x0u)
+#endif
+#ifndef UART_LSR_THRE
+#define UART_LSR_THRE                       (0x20u)
+#endif
+
 /******************************************************************************
 **              PROTOTIPOS INTERNOS
 ******************************************************************************/
@@ -68,6 +101,7 @@ extern void cbcr422sp_to_rgb565_c(const unsigned char * restrict, unsigned int,
         unsigned int, unsigned short * restrict, unsigned int, unsigned);
 static void SetUpLCD(void);
 static void LCDIsr(void);
+static void LcdRestart(void);
 static void ConvertToRgb(unsigned short *rgb);
 #endif
 
@@ -75,6 +109,7 @@ static uint32_t DetectCpuHz(void);
 static void SetupIntc(void);
 static void SetUpVPIFRx(void);
 static void VPIFIsr(void);
+static void VpifRestart(void);
 static void SetUpSyncAndUart(void);
 #if LED_UART_ENABLE
 static void UartSendFrame(const char *buf, int len);
@@ -83,6 +118,9 @@ static void FrameProcess(void);
 #if LED_DEBUG_OUT
 static void DebugOut(const char *frame, int len);
 static void DebugText(const char *txt);
+#endif
+#if LED_DEBUG_OUT == 2
+static void DebugPump(void);
 #endif
 
 /******************************************************************************
@@ -110,11 +148,24 @@ static volatile unsigned int display_buff_1 = 0u;
 static volatile unsigned int changed = 0u, updated = 3u;
 static unsigned short        *videoTopRgb1, *videoTopRgb2;
 
+/* 1 = rearrancar el LCDC si se vacia su FIFO o pierde el sincronismo
+ * (como el driver da8xx-fb de Linux); 0 = solo contar (diagnostico) */
+volatile int                 lcd_auto_recover = 1;
+static volatile uint32_t     lcd_err_count = 0u;
+
 #pragma DATA_ALIGN(Rgb_buffer1, 128)
 #pragma DATA_ALIGN(Rgb_buffer2, 128)
 static unsigned short Rgb_buffer1[DISPLAY_IMAGE_WIDTH * DISPLAY_IMAGE_HEIGHT + 16];
 static unsigned short Rgb_buffer2[DISPLAY_IMAGE_WIDTH * DISPLAY_IMAGE_HEIGHT + 16];
 static const short    ccCoeff[5] = {0x2000, 0x2BDD, -0x0AC5, -0x1658, 0x3770};
+#endif
+
+#if LED_DEBUG_OUT == 2
+/* Cola de depuracion (potencia de 2). A 115200 baudios caben ~11 KB/s y el
+ * texto ocupa ~0,3 KB/s, asi que solo se pierde algo si se abusa del printf. */
+#define DBG_RING_SIZE                       (2048u)
+static char                  dbg_ring[DBG_RING_SIZE];
+static unsigned int          dbg_head = 0u, dbg_tail = 0u;
 #endif
 
 /******************************************************************************
@@ -149,9 +200,12 @@ int main(void)
     unsigned int i;
 #endif
 
-    /* 1. Maxima prioridad DMA para VPIF y LCDC */
+    /* 1. Maxima prioridad DMA para VPIF y LCDC, y arbitraje de la DDR2 para
+     *    que ninguna peticion espere demasiado (evita que el LCDC se quede sin
+     *    datos: imagen desplazada, partida o congelada) */
     HWREG(SOC_SYSCFG_0_REGS + SYSCFG0_MSTPRI1) &= 0x00FFFFFFu;
     HWREG(SOC_SYSCFG_0_REGS + SYSCFG0_MSTPRI2) &= 0x0FFFFFFFu;
+    HWREG(DDR2_PBBPR_REG) = DDR2_PBBPR_VALUE;
 
     /* 2. Cache L1 (32 KB inst + 32 KB datos) sobre DDR2 (0xC0000000..0xCFFFFFFF) */
     CacheEnableMAR((unsigned int)0xC0000000u, (unsigned int)0x10000000u);
@@ -212,6 +266,9 @@ int main(void)
     VPIFPinMuxSetup();
 #if LED_VGA_ENABLE
     SetUpLCD();
+    /* Interrupciones de error del LCDC (FIFO vacia y perdida de sincronismo):
+     * LCDIsr las limpia y rearranca el raster */
+    HWREG(LCDC_RASTER_CTRL_REG) |= (LCDC_RASTER_FUF_EN | LCDC_RASTER_SL_EN);
 #endif
 
     SetUpVPIFRx();
@@ -249,21 +306,26 @@ int main(void)
     /* 6. Lazo principal de tiempo real */
     while (1)
     {
-#if LED_DEBUG_OUT
         uint32_t t_wait = CYCLES_NOW();
         while (!captured)
         {
+#if LED_DEBUG_OUT == 2
+            DebugPump();    /* Tiempo libre: vaciar la cola de depuracion */
+#endif
             if ((uint32_t)(CYCLES_NOW() - t_wait) > g_cpu_hz)
             {
-                DebugText("[DSP] Sin imagenes de la camara (VPIF): revisar que la "
-                          "camara este alimentada, el RCA en J9 y NTSC/PAL "
-                          "(CAMERA_PAL). Sin imagen no se envia $GATE.\r\n");
+                /* 1 s sin imagenes: rearrancar la captura (tambien en vuelo,
+                 * donde antes el programa se quedaba esperando para siempre) */
+                VpifRestart();
+#if LED_DEBUG_OUT
+                DebugText("[DSP] Sin imagenes de la camara (VPIF) durante 1 s: "
+                          "rearrancando captura. Revisar alimentacion de la camara, "
+                          "RCA en J9 y NTSC/PAL (CAMERA_PAL). Sin imagen no se "
+                          "envia $GATE.\r\n");
+#endif
                 t_wait = CYCLES_NOW();
             }
         }
-#else
-        while (!captured);
-#endif
         captured = 0u;
         FrameProcess();
         processed = 1u;
@@ -319,7 +381,23 @@ static void FrameProcess(void)
 
 #if LED_VGA_ENABLE
     {
+        static uint32_t vga_stuck = 0u;
         int every = led_vga_every;
+
+        /* Vigilante: si tras un cambio de buffer el LCDC no confirma los dos
+         * fines de frame (updated != 3) en 0,5 s, la VGA se quedaria congelada
+         * para siempre. Se rearranca el LCDC y se sigue. */
+        if (updated != 3u) {
+            if (++vga_stuck >= VGA_WATCHDOG_FRAMES) {
+                LcdRestart();
+                led_res.vga_resets++;
+                vga_stuck = 0u;
+            }
+        } else {
+            vga_stuck = 0u;
+        }
+        led_res.lcd_errors = lcd_err_count;
+
         if (every > 0 && updated == 3u && (led_res.frame % (uint32_t)every) == 0u) {
             vga_now  = 1;
             rgb      = pingpong ? videoTopRgb1 : videoTopRgb2;
@@ -377,14 +455,25 @@ static void FrameProcess(void)
     led_res.t_total_us = (t2 - t0) / cpu_mhz;
 
 #if LED_DEBUG_OUT
-    /* 4. Depuracion diferida en frames sin refresco VGA */
+    /* 4. Depuracion cada led_print_every frames.
+     *    UART2 (modo 2): solo se formatea y se encola (~0,1 ms); se envia
+     *    mientras se espera la siguiente imagen, asi que vale en cualquier
+     *    frame, tambien con led_vga_every = 1.
+     *    CCS (modo 1): printf para la DSP, solo en frames sin VGA. */
     {
         int print_every = led_print_every;
+#if LED_DEBUG_OUT == 2
+        if (print_every > 0 && (led_res.frame % (uint32_t)print_every) == 0u) {
+#else
         if (!vga_now && print_every > 0 &&
             (led_res.frame % (uint32_t)print_every) == 0u) {
+#endif
             DebugOut(gate_frame, len);
         }
     }
+#endif
+#if LED_DEBUG_OUT == 2
+    DebugPump();
 #endif
 }
 
@@ -395,7 +484,17 @@ static void FrameProcess(void)
 static void DebugText(const char *txt)
 {
 #if LED_DEBUG_OUT == 2
-    while (*txt) UARTCharPut(SOC_UART_2_REGS, (unsigned char)*txt++);
+    /* Encolar sin esperar; si la cola esta llena se descarta y se cuenta */
+    while (*txt) {
+        unsigned int next = (dbg_head + 1u) & (DBG_RING_SIZE - 1u);
+        if (next == dbg_tail) {
+            led_res.dbg_lost++;
+        } else {
+            dbg_ring[dbg_head] = *txt;
+            dbg_head = next;
+        }
+        txt++;
+    }
 #else
     printf("%s", txt);
 #endif
@@ -403,9 +502,25 @@ static void DebugText(const char *txt)
 
 static void DebugOut(const char *frame, int len)
 {
-    static char dbg[320];
+    static char dbg[GATE_DEBUG_MAX];
     gate_debug_format(dbg, frame, len, &led_res);
     DebugText(dbg);
+}
+#endif
+
+#if LED_DEBUG_OUT == 2
+/* Mete en la FIFO de UART2 (16 bytes) lo que quepa, sin esperar nunca.
+ * Con FIFO activada, THRE = 1 significa FIFO de transmision vacia. */
+static void DebugPump(void)
+{
+    if (dbg_tail != dbg_head &&
+        (HWREG(SOC_UART_2_REGS + UART_LSR) & UART_LSR_THRE) != 0u) {
+        int k;
+        for (k = 0; k < 16 && dbg_tail != dbg_head; k++) {
+            HWREG(SOC_UART_2_REGS + UART_THR) = (unsigned int)(unsigned char)dbg_ring[dbg_tail];
+            dbg_tail = (dbg_tail + 1u) & (DBG_RING_SIZE - 1u);
+        }
+    }
 }
 #endif
 
@@ -485,6 +600,21 @@ static void SetUpVPIFRx(void)
 #else
     VPIFCaptureModeConfig(SOC_VPIF_0_REGS, VPIF_480I, VPIF_CHANNEL_0, 0, (struct vbufParam *)0);
 #endif
+}
+
+/* Rearranque de la captura tras 1 s sin interrupciones de VPIF (camara
+ * desenchufada, caida de tension o perdida de sincronismo del TVP5147).
+ * Si la camara sigue sin senal no pasa nada: se reintenta cada segundo. */
+static void VpifRestart(void)
+{
+    IntDisable(C674X_MASK_INT5);
+    VPIFCaptureChanenDisable(SOC_VPIF_0_REGS, VPIF_CHANNEL_0);
+    VPIFInterruptStatusClear(SOC_VPIF_0_REGS, VPIF_FRAMEINT_CH0);
+    IntEventClear(SYS_INT_VPIF_INT);
+    processed = 1u;
+    VPIFCaptureChanenEnable(SOC_VPIF_0_REGS, VPIF_CHANNEL_0);
+    IntEnable(C674X_MASK_INT5);
+    led_res.vpif_restarts++;
 }
 
 #if LED_VGA_ENABLE
@@ -572,10 +702,45 @@ static void VPIFIsr(void)
 }
 
 #if LED_VGA_ENABLE
+/* Rearranque completo del LCDC: ambos descriptores DMA al buffer que se esta
+ * mostrando y estado del doble buffer limpio (updated = 3, changed = 0). */
+static void LcdRestart(void)
+{
+    unsigned short *buf = display_buff_1 ? Rgb_buffer1 : Rgb_buffer2;
+
+    IntDisable(C674X_MASK_INT6);
+    HWREG(LCDC_RASTER_CTRL_REG) &= ~LCDC_RASTER_LCDEN;
+    HWREG(LCDC_STAT_REG) = HWREG(LCDC_STAT_REG);          /* Limpiar (W1C) */
+    RasterDMAFBConfig(SOC_LCDC_0_REGS, (unsigned int)buf,
+                      (unsigned int)(buf + DISPLAY_IMAGE_WIDTH * DISPLAY_IMAGE_HEIGHT + 15), 0);
+    RasterDMAFBConfig(SOC_LCDC_0_REGS, (unsigned int)buf,
+                      (unsigned int)(buf + DISPLAY_IMAGE_WIDTH * DISPLAY_IMAGE_HEIGHT + 15), 1);
+    updated = 3u;
+    changed = 0u;
+    HWREG(LCDC_RASTER_CTRL_REG) |= LCDC_RASTER_LCDEN;
+    IntEventClear(SYS_INT_LCDC_INT);
+    IntEnable(C674X_MASK_INT6);
+}
+
 static void LCDIsr(void)
 {
-    unsigned int status;
+    unsigned int status, raw;
     IntEventClear(SYS_INT_LCDC_INT);
+
+    /* Errores: la FIFO del LCDC se vacio (la DDR2 no entrego a tiempo) o se
+     * perdio el sincronismo. Sin rearranque la imagen queda desplazada o
+     * partida. Mismo tratamiento que el driver da8xx-fb de Linux. */
+    raw = HWREG(LCDC_STAT_REG);
+    if (raw & (LCDC_STAT_FIFO_UNDERFLOW | LCDC_STAT_SYNC_LOST)) {
+        lcd_err_count++;
+        if (lcd_auto_recover) {
+            HWREG(LCDC_RASTER_CTRL_REG) &= ~LCDC_RASTER_LCDEN;
+            HWREG(LCDC_STAT_REG) = raw;
+            HWREG(LCDC_RASTER_CTRL_REG) |= LCDC_RASTER_LCDEN;
+            return;
+        }
+        HWREG(LCDC_STAT_REG) = raw & (LCDC_STAT_FIFO_UNDERFLOW | LCDC_STAT_SYNC_LOST);
+    }
 
     status = RasterIntStatus(SOC_LCDC_0_REGS,
             RASTER_END_OF_FRAME0_INT_STAT | RASTER_END_OF_FRAME1_INT_STAT);
