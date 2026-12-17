@@ -6,6 +6,10 @@
 -stack 0x2000
 -heap  0x1000
 
+// Modelo de inicializacion ROM (-c = --rom_model): necesario para grabar el
+// programa en la NAND y arrancar sin CCS. Ver LEEME_NAND.md.
+--rom_model
+
 // ============================================================================
 //                         System Memory Map
 // ============================================================================
@@ -28,8 +32,7 @@ SECTIONS
     .text:fast
     {
         cbcr422sp_to_rgb565_dsp.obj(.text)
-        /* Descomenta si anades el modulo separado led_detect.c: */
-        /* led_detect.obj(.text) */
+        led_detect.obj(.text)       /* Deteccion en SRAM interna (G2) */
     }                 > L2
 
     /* Resto del codigo y tablas en DDR2 (aceleradas por cache L1P/L1D) */

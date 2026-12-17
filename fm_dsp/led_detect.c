@@ -32,6 +32,17 @@ volatile int led_roi_enable  = 1;    /* 1 = buscar solo cerca de la ultima puert
 volatile int led_roi_margin  = 48;   /* Margen fijo de la ROI (px) + medio tamano del marco */
 volatile int led_vga_every   = 2;    /* Refrescar VGA 1 de cada N frames (0 = nunca)        */
 
+/* Filtros de forma con perspectiva (16/12 G2). Un valor < 0 desactiva el filtro.
+ * Con perspectiva el rectangulo se ve como un trapecio, pero si el dron va mas o
+ * menos nivelado, al menos un par de lados opuestos sigue paralelo y las dos
+ * diagonales miden casi lo mismo. Pruebas en PC (escenas sinteticas): falsos
+ * positivos con 4-8 manchas rojas al azar 74 % -> 27 %, sin perder ninguna vista
+ * de lado (yaw 0-60 grados, roll +-15) ni de lado + 10 grados desde abajo.      */
+volatile int led_par_tol     = 67;   /* Par de lados opuestos paralelos: sin^2(angulo)*1000 */
+                                     /* 18 = 8 grados, 45 = 12, 67 = 15, 117 = 20            */
+volatile int led_diag_tol    = 200;  /* Diferencia maxima de diagonales (x1000 de la suma)   */
+volatile int led_size_ratio  = 4;    /* Pixeles del LED mayor <= N x los del menor           */
+
 led_result_t led_res;
 
 /******************************************************************************
@@ -190,6 +201,21 @@ static int led_score_quad(const led_t q[LED_N], int *out_minx, int *out_miny,
         if ((ex[i] * ey[ni] - ey[i] * ex[ni]) <= 0) return -1;
     }
 
+    /* Perspectiva (G2): al menos un par de lados opuestos casi paralelo.
+     * sin^2 del angulo entre lados opuestos = cruz^2 / (|a|^2 |b|^2). En float
+     * porque cruz^2 no cabe en int32 (el C674x tiene coma flotante por hardware). */
+    if (led_par_tol >= 0) {
+        float c02 = (float)ex[0] * (float)ey[2] - (float)ey[0] * (float)ex[2];
+        float c13 = (float)ex[1] * (float)ey[3] - (float)ey[1] * (float)ex[3];
+        float p02 = (c02 * c02) / ((float)s[0] * (float)s[2]);
+        float p13 = (c13 * c13) / ((float)s[1] * (float)s[3]);
+        float pmin = (p02 < p13) ? p02 : p13;
+        if (pmin * 1000.0f > (float)led_par_tol) return -1;
+    }
+
+    /* LEDs de tamano parecido (son el mismo LED; la perspectiva no los cambia x4) */
+    if (led_size_ratio > 0 && n_max > led_size_ratio * n_min) return -1;
+
     /* Lados opuestos y proporcion del marco (<= 3:1 => al cuadrado <= 9) */
     if (s[0] > 9 * s[2] || s[2] > 9 * s[0]) return -1;
     if (s[1] > 9 * s[3] || s[3] > 9 * s[1]) return -1;
@@ -217,6 +243,7 @@ static int led_score_quad(const led_t q[LED_N], int *out_minx, int *out_miny,
     diag_diff = d1_sq - d2_sq;
     if (diag_diff < 0) diag_diff = -diag_diff;
     diag_err = (diag_diff * 1000) / diag_sum;
+    if (led_diag_tol >= 0 && diag_err > led_diag_tol) return -1; /* G2: perspectiva */
 
     /* Desempate suave a favor de 4 puntos de tamano similar */
     size_pen = (n_max > 0) ? (((n_max - n_min) * 50) / n_max) : 0;

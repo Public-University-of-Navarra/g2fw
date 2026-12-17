@@ -14,3 +14,5 @@ Release/
 *.tmp
 *_linkInfo.xml
 project.log
+# Carpeta temporal de CCS (no se versiona)
+.ccs-temp/

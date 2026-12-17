@@ -87,7 +87,7 @@ typedef struct {
     int      n_blobs;        /* Manchas validas tras filtro geometrico       */
     int      found;          /* 1 si se detecta el marco de 4 LEDs, 0 si no  */
     int      n_leds;         /* LEDs validos detectados (0..4)               */
-    led_t    led[LED_N];     /* Ordenados: sup-izq, sup-der, inf-izq, inf-der*/
+    led_t    led[LED_N];     /* Orden ciclico (horario) alrededor del centro */
     int      frame_x0, frame_y0, frame_x1, frame_y1; /* Caja del marco 4 LEDs*/
     int      img_cx, img_cy; /* Centro en pantalla (0..639, 0..479) para VGA */
     int      cx, cy;         /* Centro respecto al centro de imagen (trama)  */
@@ -134,6 +134,11 @@ extern volatile int led_field_only;
 extern volatile int led_roi_enable;
 extern volatile int led_roi_margin;
 extern volatile int led_vga_every;
+
+/* Filtros de forma con perspectiva (G2) */
+extern volatile int led_par_tol;
+extern volatile int led_diag_tol;
+extern volatile int led_size_ratio;
 
 /******************************************************************************
 **              API PUBLICA DE DETECCION
