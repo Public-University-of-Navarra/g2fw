@@ -41,7 +41,6 @@ SECTIONS
          * (#pragma CODE_SECTION en cbcr422sp_to_rgb565_dsp.c): se nombra
          * explicitamente para asegurar que acaba en L2 */
         cbcr422sp_to_rgb565_dsp.obj(.text:intrinsic)
-        cbcr422sp_to_rgb565_dsp.obj(.text)
         led_detect.obj(.text)                 /* Deteccion en SRAM interna L2  */
     }                 > L2
 
