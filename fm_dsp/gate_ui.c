@@ -164,11 +164,11 @@ static void vga_draw_osd(unsigned short *img, int w, int h, const led_result_t *
     else                           cmd_color = RGB565_AMARILLO;
 
     if (res->found) {
-        sprintf(line_cmd, "IR:%s CX:%+d CY:%+d", led_cmd_name(res->cmd), res->cx, res->cy);
+        sprintf(line_cmd, "IR:%s X:%+d Y:%+d", led_cmd_name(res->cmd), res->cx, res->cy);
     } else {
         sprintf(line_cmd, "IR:%s", led_cmd_name(res->cmd));
     }
-    vga_draw_text(img, w, h, 316, 4, line_cmd, 2, cmd_color);
+    vga_draw_text(img, w, h, 280, 4, line_cmd, 2, cmd_color);
 }
 
 void vga_draw_overlay(unsigned short *img, int w, int h, const led_result_t *res)

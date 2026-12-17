@@ -3,7 +3,7 @@
  * \file  led_detect.c
  * \brief Motor de deteccion de 4 LEDs rojos en YCbCr 4:2:2 (croma primero,
  *        agrupacion por tramos horizontales, modo campo unico, ROI y
- *        seleccion de cuarteta invariante a rotacion).
+ *        seleccion de cuarteta rectangular con perspectiva invariante a rotacion).
  */
 #include "led_detect.h"
 
@@ -32,30 +32,39 @@ volatile int led_roi_enable  = 1;    /* 1 = buscar solo cerca de la ultima puert
 volatile int led_roi_margin  = 48;   /* Margen fijo de la ROI (px) + medio tamano del marco */
 volatile int led_vga_every   = 2;    /* Refrescar VGA 1 de cada N frames (0 = nunca)        */
 
-/* Filtros de forma con perspectiva (16/12 G2). Un valor < 0 desactiva el filtro.
- * Con perspectiva el rectangulo se ve como un trapecio, pero si el dron va mas o
- * menos nivelado, al menos un par de lados opuestos sigue paralelo y las dos
- * diagonales miden casi lo mismo. Pruebas en PC (escenas sinteticas): falsos
- * positivos con 4-8 manchas rojas al azar 74 % -> 27 %, sin perder ninguna vista
- * de lado (yaw 0-60 grados, roll +-15) ni de lado + 10 grados desde abajo.      */
-volatile int led_par_tol     = 67;   /* Par de lados opuestos paralelos: sin^2(angulo)*1000 */
-                                     /* 18 = 8 grados, 45 = 12, 67 = 15, 117 = 20            */
-volatile int led_diag_tol    = 200;  /* Diferencia maxima de diagonales (x1000 de la suma)   */
-volatile int led_size_ratio  = 4;    /* Pixeles del LED mayor <= N x los del menor           */
+/* Filtros de forma rectangular con perspectiva (hibrido G2).
+ * Con perspectiva el rectangulo se proyecta como trapecio isosceles: al menos
+ * un par de lados opuestos sigue paralelo (pmin) y las dos diagonales miden
+ * casi lo mismo (diag_err). Un valor < 0 desactiva el filtro correspondiente. */
+volatile int led_par_tol     = 67;   /* Mejor par opuesto paralelo: sin^2(ang)*1000         */
+                                     /* 18=8 deg, 45=12 deg, 67=15 deg, 117=20 deg          */
+volatile int led_par2_tol    = -1;   /* Segundo par opuesto (-1=libre por perspectiva;      */
+                                     /* subir a 67..117 en banco para rectangulo estricto)  */
+volatile int led_diag_tol    = 200;  /* Diferencia max de diagonales (x1000 de la suma)     */
+volatile int led_size_ratio  = 4;    /* Pixeles del LED mayor <= N x los del menor (<=0 off)*/
+volatile int led_min_side_px = 10;   /* Lado minimo entre LEDs consecutivos del marco (px)  */
 
 led_result_t led_res;
 
 /******************************************************************************
 **              TIPOS INTERNOS Y ESTADO DE LA ROI
 ******************************************************************************/
-/* 8 candidatos => hasta 70 cuartetas (subir a 12 si hay mas de 4 distractores) */
-#define LED_MAX_CANDS 8
+/* 10 candidatos => hasta 210 cuartetas (mas robusto ante distractores rojos) */
+#define LED_MAX_CANDS 10
 
 typedef struct {
     int32_t sx, sy;
     int32_t n;
     int16_t x0, y0, x1, y1;
 } led_cluster_t;
+
+typedef struct {
+    int     par_tol;
+    int     par2_tol;
+    int     diag_tol;
+    int     size_ratio;
+    int32_t min_side_sq;
+} led_geom_t;
 
 static int led_roi_valid = 0;
 static int led_roi_nx0, led_roi_ny0, led_roi_nx1, led_roi_ny1;
@@ -139,12 +148,14 @@ static void led_merge(led_cluster_t *cl, int *ncl, int r)
     }
 }
 
-/* Ordena 4 puntos en sentido horario alrededor de su centroide (0..360 grados) */
+/* Ordena 4 puntos en sentido horario alrededor de su centroide (0..360 grados)
+ * y rota el ciclo para dejar: 0=sup-izq, 1=sup-der, 2=inf-der, 3=inf-izq. */
 static void led_sort_cyclic(led_t q[LED_N])
 {
     int32_t cx4 = (int32_t)q[0].x + q[1].x + q[2].x + q[3].x;
     int32_t cy4 = (int32_t)q[0].y + q[1].y + q[2].y + q[3].y;
-    int i, j;
+    int i, j, best_k, best_ysum;
+    led_t tmp[LED_N];
 
     for (i = 0; i < LED_N - 1; i++) {
         for (j = i + 1; j < LED_N; j++) {
@@ -166,10 +177,27 @@ static void led_sort_cyclic(led_t q[LED_N])
             }
         }
     }
+
+    /* Arista superior = pareja consecutiva (q[k], q[k+1]) con menor suma de Y */
+    best_k = 0;
+    best_ysum = q[0].y + q[1].y;
+    for (i = 1; i < LED_N; i++) {
+        int ni = (i + 1) & 3;
+        int ysum = q[i].y + q[ni].y;
+        if (ysum < best_ysum || (ysum == best_ysum && q[i].x < q[best_k].x)) {
+            best_ysum = ysum;
+            best_k = i;
+        }
+    }
+    if (best_k != 0) {
+        for (i = 0; i < LED_N; i++) tmp[i] = q[(best_k + i) & 3];
+        for (i = 0; i < LED_N; i++) q[i] = tmp[i];
+    }
 }
 
-/* Puntuacion euclidea invariante a rotacion (menor = mejor) o -1 si no valida */
-static int led_score_quad(const led_t q[LED_N], int *out_minx, int *out_miny,
+/* Puntuacion euclidea con perspectiva invariante a rotacion (menor = mejor, -1 = descartada) */
+static int led_score_quad(const led_t q[LED_N], const led_geom_t *g,
+                          int *out_minx, int *out_miny,
                           int *out_maxx, int *out_maxy)
 {
     int i;
@@ -179,7 +207,8 @@ static int led_score_quad(const led_t q[LED_N], int *out_minx, int *out_miny,
     int32_t ex[LED_N], ey[LED_N], s[LED_N];
     int32_t d1x, d1y, d2x, d2y, d1_sq, d2_sq, diag_sum, diag_diff, diag_err;
     int32_t mx_err, my_err, mid_sq, mid_err;
-    int size_pen;
+    float c02, c13, p02, p13, pmin, pmax;
+    int par_pen, size_pen;
 
     for (i = 0; i < LED_N; i++) {
         int ni = (i + 1) & 3;
@@ -192,37 +221,40 @@ static int led_score_quad(const led_t q[LED_N], int *out_minx, int *out_miny,
         ex[i] = (int32_t)(q[ni].x - q[i].x);
         ey[i] = (int32_t)(q[ni].y - q[i].y);
         s[i]  = ex[i] * ex[i] + ey[i] * ey[i];
-        if (s[i] < 16) return -1; /* Lado minimo >= 4 px */
+        if (s[i] < g->min_side_sq) return -1;
     }
 
-    /* Convexidad estricta: descarta formas cruzadas o concavas */
+    /* 1. Convexidad estricta: descarta formas cruzadas o concavas */
     for (i = 0; i < LED_N; i++) {
         int ni = (i + 1) & 3;
         if ((ex[i] * ey[ni] - ey[i] * ex[ni]) <= 0) return -1;
     }
 
-    /* Perspectiva (G2): al menos un par de lados opuestos casi paralelo.
-     * sin^2 del angulo entre lados opuestos = cruz^2 / (|a|^2 |b|^2). En float
-     * porque cruz^2 no cabe en int32 (el C674x tiene coma flotante por hardware). */
-    if (led_par_tol >= 0) {
-        float c02 = (float)ex[0] * (float)ey[2] - (float)ey[0] * (float)ex[2];
-        float c13 = (float)ex[1] * (float)ey[3] - (float)ey[1] * (float)ex[3];
-        float p02 = (c02 * c02) / ((float)s[0] * (float)s[2]);
-        float p13 = (c13 * c13) / ((float)s[1] * (float)s[3]);
-        float pmin = (p02 < p13) ? p02 : p13;
-        if (pmin * 1000.0f > (float)led_par_tol) return -1;
-    }
+    /* 2. Los 4 LEDs del marco deben tener tamano parecido */
+    if (n_min <= 0) return -1;
+    if (g->size_ratio > 0 && n_max > g->size_ratio * n_min) return -1;
 
-    /* LEDs de tamano parecido (son el mismo LED; la perspectiva no los cambia x4) */
-    if (led_size_ratio > 0 && n_max > led_size_ratio * n_min) return -1;
+    /* 3. Paralelismo de lados opuestos con perspectiva (FPU hardware C674x):
+     *    sin^2(angulo) = cruz^2 / (|a|^2 |b|^2).
+     *    p02 = arista superior vs inferior; p13 = arista derecha vs izquierda. */
+    c02 = (float)ex[0] * (float)ey[2] - (float)ey[0] * (float)ex[2];
+    c13 = (float)ex[1] * (float)ey[3] - (float)ey[1] * (float)ex[3];
+    p02 = (c02 * c02) / ((float)s[0] * (float)s[2]);
+    p13 = (c13 * c13) / ((float)s[1] * (float)s[3]);
+    if (p02 < p13) { pmin = p02; pmax = p13; }
+    else           { pmin = p13; pmax = p02; }
 
-    /* Lados opuestos y proporcion del marco (<= 3:1 => al cuadrado <= 9) */
-    if (s[0] > 9 * s[2] || s[2] > 9 * s[0]) return -1;
-    if (s[1] > 9 * s[3] || s[3] > 9 * s[1]) return -1;
+    if (g->par_tol  >= 0 && (pmin * 1000.0f) > (float)g->par_tol)  return -1;
+    if (g->par2_tol >= 0 && (pmax * 1000.0f) > (float)g->par2_tol) return -1;
+
+    /* 4. Lados opuestos <= 2.23:1 (al cuadrado <= 5; cubre perspectiva yaw 60 deg)
+     *    y relacion de aspecto ancho/alto <= 3:1 (al cuadrado <= 9) */
+    if (s[0] > 5 * s[2] || s[2] > 5 * s[0]) return -1;
+    if (s[1] > 5 * s[3] || s[3] > 5 * s[1]) return -1;
     if (s[0] > 9 * s[1] || s[1] > 9 * s[0]) return -1;
     if (s[2] > 9 * s[3] || s[3] > 9 * s[2]) return -1;
 
-    /* Diagonales q[0]-q[2] y q[1]-q[3] */
+    /* 5. Diagonales q[0]-q[2] y q[1]-q[3] */
     d1x = (int32_t)(q[2].x - q[0].x);
     d1y = (int32_t)(q[2].y - q[0].y);
     d2x = (int32_t)(q[3].x - q[1].x);
@@ -230,27 +262,28 @@ static int led_score_quad(const led_t q[LED_N], int *out_minx, int *out_miny,
     d1_sq = d1x * d1x + d1y * d1y;
     d2_sq = d2x * d2x + d2y * d2y;
     diag_sum = d1_sq + d2_sq;
-    if (diag_sum < 128) return -1; /* Diagonal RMS minima ~8 px */
+    if (diag_sum < (g->min_side_sq << 1)) return -1;
 
-    /* Cruce de diagonales en su punto medio (invariante a rotacion) */
+    /* Cruce de diagonales en su punto medio (tolera trapecios en perspectiva 2:1) */
     mx_err = (int32_t)(q[0].x + q[2].x) - (q[1].x + q[3].x);
     my_err = (int32_t)(q[0].y + q[2].y) - (q[1].y + q[3].y);
     mid_sq = mx_err * mx_err + my_err * my_err;
     if (mid_sq > (diag_sum >> 2)) return -1; /* Sin desbordamiento en int32 */
     mid_err = (mid_sq * 4000) / diag_sum;
 
-    /* Igualdad de diagonales (0 = rectangulo real o trapecio simetrico) */
+    /* Igualdad de diagonales (descarta rombos y paralelogramos torcidos) */
     diag_diff = d1_sq - d2_sq;
     if (diag_diff < 0) diag_diff = -diag_diff;
     diag_err = (diag_diff * 1000) / diag_sum;
-    if (led_diag_tol >= 0 && diag_err > led_diag_tol) return -1; /* G2: perspectiva */
+    if (g->diag_tol >= 0 && diag_err > g->diag_tol) return -1;
 
-    /* Desempate suave a favor de 4 puntos de tamano similar */
-    size_pen = (n_max > 0) ? (((n_max - n_min) * 50) / n_max) : 0;
+    /* Desempate a favor del mejor paralelismo y los 4 LEDs de tamano mas parejo */
+    par_pen  = (int)(pmin * 2000.0f);
+    size_pen = (n_max > 0) ? (((n_max - n_min) * 120) / n_max) : 0;
 
     *out_minx = minx; *out_miny = miny;
     *out_maxx = maxx; *out_maxy = maxy;
-    return (int)(mid_err * 2 + diag_err + size_pen);
+    return (int)(mid_err * 2 + diag_err + par_pen + size_pen);
 }
 
 static char led_command(int cx, int cy, int dead)
@@ -292,6 +325,7 @@ void led_detect(const unsigned char * restrict Y,
     static led_cluster_t cl[LED_MAX_CLUSTERS];
     led_t cands[LED_MAX_CANDS], q[LED_N], best_q[LED_N];
     int cand_idx[LED_MAX_CANDS];
+    led_geom_t geom;
     int ncl = 0, nc = 0, last = -1, x, y, k, j, a, b, c, d;
     int best_score = -1;
     int best_minx = 0, best_miny = 0, best_maxx = 0, best_maxy = 0;
@@ -315,6 +349,17 @@ void led_detect(const unsigned char * restrict Y,
     int ystep     = led_field_only ? 2 : 1;
     int wgt       = ystep;
     int show_mask = (rgb != 0) && (led_show_mask != 0);
+    int min_side  = led_min_side_px;
+    int sz_ratio  = led_size_ratio;
+
+    if (min_side < 4)   min_side = 4;
+    if (sz_ratio > 100) sz_ratio = 100;
+
+    geom.par_tol     = led_par_tol;
+    geom.par2_tol    = led_par2_tol;
+    geom.diag_tol    = led_diag_tol;
+    geom.size_ratio  = sz_ratio;
+    geom.min_side_sq = (int32_t)min_side * (int32_t)min_side;
 
     res->n_red    = 0;
     res->n_blobs  = 0;
@@ -335,7 +380,12 @@ void led_detect(const unsigned char * restrict Y,
         rx0 = 0; ry0 = 0; rx1 = disp_w; ry1 = disp_h;
         res->roi_used = 0;
     }
+    if (rx0 < 0) rx0 = 0;
     rx0 &= ~1;
+    if (rx1 > disp_w) rx1 = disp_w;
+    rx1 &= ~1;
+    if (ry0 < 0) ry0 = 0;
+    if (ry1 > disp_h) ry1 = disp_h;
     if (ystep == 2) ry0 &= ~1;
     res->roi_x0 = rx0; res->roi_y0 = ry0; res->roi_x1 = rx1; res->roi_y1 = ry1;
 
@@ -411,7 +461,7 @@ void led_detect(const unsigned char * restrict Y,
         return;
     }
 
-    /* Evaluar cuartetas en orden ciclico (invariante a la rotacion de camara) */
+    /* Evaluar cuartetas ordenadas en ciclo horario (0=TL, 1=TR, 2=BR, 3=BL) */
     for (a = 0; a < nc - 3; a++) {
         for (b = a + 1; b < nc - 2; b++) {
             for (c = b + 1; c < nc - 1; c++) {
@@ -422,7 +472,7 @@ void led_detect(const unsigned char * restrict Y,
                     q[2] = cands[c];
                     q[3] = cands[d];
                     led_sort_cyclic(q);
-                    sc = led_score_quad(q, &minx, &miny, &maxx, &maxy);
+                    sc = led_score_quad(q, &geom, &minx, &miny, &maxx, &maxy);
                     if (sc >= 0 && (best_score < 0 || sc < best_score)) {
                         best_score = sc;
                         best_minx  = minx; best_miny = miny;

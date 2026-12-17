@@ -1,13 +1,13 @@
 // ============================================================================
-// Linker Command File - Dron G2 (TMS320C6748 LCDK)
-// Configurar --rom_model, -stack 0x2000 y -heap 0x1000 en Project Properties
-// (si ya los fijas aqui, no los dupliques con valores distintos en CCS).
+// Linker Command File - Dron G2 (TMS320C6748 LCDK) - Version hibrida
+// Configurar ABI eabi y --zero_init=on en Project Properties.
+// (Si fijas -stack, -heap o --rom_model en CCS, no pongas valores distintos.)
 // ============================================================================
 -stack 0x2000
 -heap  0x1000
 
-// Modelo de inicializacion ROM (-c = --rom_model): necesario para grabar el
-// programa en la NAND y arrancar sin CCS. Ver LEEME_NAND.md.
+// Modelo de inicializacion ROM (-c = --rom_model): obligatorio para grabar
+// la imagen AIS en la NAND y arrancar sin CCS.
 --rom_model
 
 // ============================================================================
@@ -17,8 +17,8 @@ MEMORY
 {
     L1P:    o = 0x11E00000   l = 0x00008000   /* 32 KB -> Cache L1P (no usar) */
     L1D:    o = 0x11F00000   l = 0x00008000   /* 32 KB -> Cache L1D (no usar) */
-    L2:     o = 0x11800000   l = 0x00040000   /* 256 KB -> SRAM interna rapida  */
-    DDR2:   o = 0xC0000000   l = 0x08000000   /* 128 MB -> DDR2 externa         */
+    L2:     o = 0x11800000   l = 0x00040000   /* 256 KB -> SRAM interna rapida */
+    DDR2:   o = 0xC0000000   l = 0x08000000   /* 128 MB -> DDR2 externa        */
 }
 
 // ============================================================================
@@ -26,13 +26,13 @@ MEMORY
 // ============================================================================
 SECTIONS
 {
-    /* Secciones criticas en SRAM interna L2 (sin activar cache L2 en codigo) */
+    /* Secciones criticas en SRAM interna L2 (mantener cache L2 desactivada) */
     .vecs: align=1024 > L2                    /* Vectores de interrupcion ISTP */
     .stack            > L2                    /* Pila del sistema (8 KB)       */
     .text:fast
     {
         cbcr422sp_to_rgb565_dsp.obj(.text)
-        led_detect.obj(.text)       /* Deteccion en SRAM interna (G2) */
+        led_detect.obj(.text)                 /* Deteccion en SRAM interna L2  */
     }                 > L2
 
     /* Resto del codigo y tablas en DDR2 (aceleradas por cache L1P/L1D) */

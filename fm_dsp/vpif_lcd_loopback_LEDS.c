@@ -2,7 +2,8 @@
 /**
  * \file  vpif_lcd_loopback_LEDS.c
  * \brief Control de hardware DSP (TMS320C6748 LCDK): captura VPIF (TVP5147),
- *        salida VGA (LCDC), UART1 + DSP_SYNC hacia ESP32 y depuracion UART2/CCS.
+ *        salida VGA (LCDC) con intercambio atomico de buffers y CacheInv fuera
+ *        de VPIFIsr, UART1 + DSP_SYNC hacia ESP32 y depuracion UART2/CCS.
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -87,8 +88,8 @@ static void DebugText(const char *txt);
 /******************************************************************************
 **              BUFFERS DMA ALINEADOS A LINEA DE CACHE (128 B) Y ESTADO
 ******************************************************************************/
-static uint32_t       g_cpu_hz = DSP_CPU_HZ_DEFAULT;
-static unsigned int   buffcount = 0u, buffcount2 = 0u;
+static uint32_t              g_cpu_hz = DSP_CPU_HZ_DEFAULT;
+static unsigned int          buffcount = 0u, buffcount2 = 0u;
 static volatile unsigned int captured = 0u, processed = 1u;
 static volatile uint32_t     vpif_isr_frames = 0u;
 
@@ -104,9 +105,10 @@ static unsigned char  *buff_luma[2], *buff_chroma[2];
 static unsigned char  *volatile videoTopY, *volatile videoTopC;
 
 #if LED_VGA_ENABLE
-static unsigned int   pingpong = 1u, display_buff_1 = 0u;
+static unsigned int          pingpong = 1u;
+static volatile unsigned int display_buff_1 = 0u;
 static volatile unsigned int changed = 0u, updated = 3u;
-static unsigned short *videoTopRgb1, *videoTopRgb2;
+static unsigned short        *videoTopRgb1, *videoTopRgb2;
 
 #pragma DATA_ALIGN(Rgb_buffer1, 128)
 #pragma DATA_ALIGN(Rgb_buffer2, 128)
@@ -163,6 +165,11 @@ int main(void)
     buff_chroma[0] = buff_chroma1;
     buff_chroma[1] = buff_chroma2;
 
+    CacheInv((unsigned int)buff_luma1,   sizeof(buff_luma1));
+    CacheInv((unsigned int)buff_luma2,   sizeof(buff_luma2));
+    CacheInv((unsigned int)buff_chroma1, sizeof(buff_chroma1));
+    CacheInv((unsigned int)buff_chroma2, sizeof(buff_chroma2));
+
 #if LED_VGA_ENABLE
     Rgb_buffer1[0] = 0x4000u;
     for (i = 1u; i < 16u; i++) Rgb_buffer1[i] = 0x0000u;
@@ -183,7 +190,7 @@ int main(void)
 #if LED_DEBUG_OUT
     {
         char msg[200];
-        sprintf(msg, "\r\n[DSP] fm-dsp-v2 arrancada. CPU %lu MHz. UART1->ESP32 a %lu baudios, "
+        sprintf(msg, "\r\n[DSP] fm-dsp-v2 hibrido arrancada. CPU %lu MHz. UART1->ESP32 a %lu baudios, "
 #if GATE_BINARY
                 "trama $GATE binaria de 14 bytes."
 #else
@@ -265,7 +272,7 @@ int main(void)
 
 /******************************************************************************
 **              PROCESADO DE FOTOGRAMA
-**  1) Detectar YCbCr -> 2) Trama UART1 + bajar DSP_SYNC -> 3) VGA -> 4) Debug
+**  1) CacheInv + Detectar -> 2) UART1 + DSP_SYNC -> 3) VGA -> 4) Debug
 ******************************************************************************/
 static void FrameProcess(void)
 {
@@ -284,6 +291,10 @@ static void FrameProcess(void)
     t0 = CYCLES_NOW();
     cpu_mhz = g_cpu_hz / 1000000u;
     if (cpu_mhz == 0u) cpu_mhz = 1u;
+
+    /* Invalidar cache del frame recien capturado fuera de VPIFIsr (no bloquea LCDIsr) */
+    CacheInv((unsigned int)videoTopY, CAPTURE_IMAGE_WIDTH * CAPTURE_IMAGE_HEIGHT);
+    CacheInv((unsigned int)videoTopC, CAPTURE_IMAGE_WIDTH * CAPTURE_IMAGE_HEIGHT);
 
     if (win_init) {
         win_t0      = t0;
@@ -311,8 +322,6 @@ static void FrameProcess(void)
         int every = led_vga_every;
         if (every > 0 && updated == 3u && (led_res.frame % (uint32_t)every) == 0u) {
             vga_now  = 1;
-            changed  = 0u;
-            updated  = 0u;
             rgb      = pingpong ? videoTopRgb1 : videoTopRgb2;
             mask_now = (led_show_mask != 0);
             if (mask_now) ConvertToRgb(rgb);
@@ -342,12 +351,23 @@ static void FrameProcess(void)
 #if LED_VGA_ENABLE
     /* 3. VGA + OSD (fuera del camino critico hacia ESP32) */
     if (vga_now) {
+        unsigned short *fb_base = rgb - 16;
+
         if (!mask_now) ConvertToRgb(rgb);
         vga_draw_overlay(rgb, DISPLAY_IMAGE_WIDTH, DISPLAY_IMAGE_HEIGHT, &led_res);
-        CacheWBInv((unsigned int)(rgb - 16), sizeof(Rgb_buffer1));
+
+        /* Proteger cabecera de paleta 16bpp y volcar cache antes de cambiar buffer */
+        fb_base[0] = 0x4000u;
+        CacheWBInv((unsigned int)fb_base, sizeof(Rgb_buffer1));
+
+        /* Cambio atomico de puntero frente a LCDIsr */
+        IntDisable(C674X_MASK_INT6);
         display_buff_1 = pingpong;
+        updated        = 0u;
         changed        = 1u;
-        pingpong       = !pingpong;
+        IntEnable(C674X_MASK_INT6);
+
+        pingpong = !pingpong;
     }
 #else
     (void)rgb; (void)mask_now; (void)vga_now;
@@ -535,9 +555,6 @@ static void VPIFIsr(void)
     buffcount2 = buffcount - 1u;
     if (buffcount == 2u) buffcount = 0u;
 
-    CacheInv((unsigned int)buff_luma[buffcount],   CAPTURE_IMAGE_WIDTH * CAPTURE_IMAGE_HEIGHT);
-    CacheInv((unsigned int)buff_chroma[buffcount], CAPTURE_IMAGE_WIDTH * CAPTURE_IMAGE_HEIGHT);
-
     VPIFCaptureFBConfig(SOC_VPIF_0_REGS, VPIF_CHANNEL_0, VPIF_TOP_FIELD,
                         VPIF_LUMA, (unsigned int)buff_luma[buffcount], CAPTURE_IMAGE_WIDTH * 2);
     VPIFCaptureFBConfig(SOC_VPIF_0_REGS, VPIF_CHANNEL_0, VPIF_TOP_FIELD,
@@ -593,6 +610,11 @@ static void LCDIsr(void)
                               (unsigned int)(Rgb_buffer2 + DISPLAY_IMAGE_WIDTH * DISPLAY_IMAGE_HEIGHT + 15), 1);
             if (changed) updated |= 0x2u;
         }
+    }
+
+    if (changed && updated == 3u)
+    {
+        changed = 0u;
     }
 }
 #endif
