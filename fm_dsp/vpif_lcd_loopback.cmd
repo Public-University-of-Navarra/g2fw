@@ -1,51 +1,59 @@
 // ============================================================================
-// Linker Command File for Linking c674 DSP Programs
-//
-// These linker options are for command line linking only. For IDE linking,
-// you should set your linker options in Project Properties.
-//         -c                    Link Using C Conventions
-//        -stack     0x1000        Software Stack Size
-//        -heap    0x1000        Heap Area Size
-// ===========================================================================
--stack 0x1000
--heap 0x1000
+// Linker Command File - Dron G2 (TMS320C6748 LCDK)
+// Configurar --rom_model, -stack 0x2000 y -heap 0x1000 en Project Properties
+// (si ya los fijas aqui, no los dupliques con valores distintos en CCS).
+// ============================================================================
+-stack 0x2000
+-heap  0x1000
 
 // ============================================================================
-//                         Specify the System Memory Map
+//                         System Memory Map
 // ============================================================================
 MEMORY
 {
-    L1P:    o = 0x11E00000        l = 0x00008000
-    L1D:    o = 0x11F00000        l = 0x00008000
-    L2:     o = 0x11800000        l = 0x00040000
-    DDR2:   o = 0xC0000000        l = 0x08000000
+    L1P:    o = 0x11E00000   l = 0x00008000   /* 32 KB -> Cache L1P (no usar) */
+    L1D:    o = 0x11F00000   l = 0x00008000   /* 32 KB -> Cache L1D (no usar) */
+    L2:     o = 0x11800000   l = 0x00040000   /* 256 KB -> SRAM interna rapida  */
+    DDR2:   o = 0xC0000000   l = 0x08000000   /* 128 MB -> DDR2 externa         */
 }
 
 // ============================================================================
-//                 Specify the Sections Allocation into Memory
+//                 Sections Allocation into Memory
 // ============================================================================
 SECTIONS
 {
-    .cinit        >        DDR2               // Initialization Tables
-    .pinit        >        DDR2               // Constructor Tables
-    .init_array   >        DDR2               // 
-    .binit        >        DDR2               // Boot Tables
-    .const        >        DDR2               // Constant Data
-    .switch       >        DDR2               // Jump Tables
-    .text         >        DDR2               // Executable Code
-    .text:_c_int00: align=1024 > DDR2         // Entrypoint
-    
-    GROUP (NEARDP_DATA)                       // group near data
+    /* Secciones criticas en SRAM interna L2 (sin activar cache L2 en codigo) */
+    .vecs: align=1024 > L2                    /* Vectores de interrupcion ISTP */
+    .stack            > L2                    /* Pila del sistema (8 KB)       */
+    .text:fast
+    {
+        cbcr422sp_to_rgb565_dsp.obj(.text)
+        /* Descomenta si anades el modulo separado led_detect.c: */
+        /* led_detect.obj(.text) */
+    }                 > L2
+
+    /* Resto del codigo y tablas en DDR2 (aceleradas por cache L1P/L1D) */
+    .text:_c_int00: align=1024 > DDR2         /* Punto de entrada              */
+    .text             > DDR2
+    .cinit            > DDR2                  /* Tablas de inicializacion      */
+    .pinit            > DDR2
+    .init_array       > DDR2
+    .binit            > DDR2
+    .const            > DDR2
+    .switch           > DDR2
+
+    GROUP (NEARDP_DATA)
     {
        .neardata
        .rodata
-       .bss                                   // note: removed fill = 0
-    }             >        DDR2
-    .far: fill = 0x0, load > DDR2             // Far Global & Static Variables
-    .fardata      >        DDR2               // Far RW Data
-    .stack        >        DDR2               // Software System Stack
-    .sysmem       >        DDR2               // Dynamic Memory Allocation Area
-    
-    .cio          >        DDR2               // C I/O Buffer
-    .vecs         >        DDR2               // Interrupt Vectors
+       .bss
+    }                 > DDR2
+
+    /* Buffers grandes de video (~2,64 MB NTSC) -> siempre en DDR2.
+     * Quitar fill=0x0 evita inflar la imagen AIS para NAND (requiere EABI
+     * con --zero_init=on; si usas COFF, restaura "fill = 0x0, load"). */
+    .far              > DDR2
+    .fardata          > DDR2
+    .sysmem           > DDR2                  /* Heap (4 KB)                   */
+    .cio              > DDR2                  /* Buffer printf CCS             */
 }
